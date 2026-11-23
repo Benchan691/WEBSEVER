@@ -1393,6 +1393,8 @@ fn profile_filter(filters: &Value, physical_collection: &str) -> Document {
         let mut ors=accepted.iter().map(|s|Bson::Document(doc!{"severity":{"$regex":format!("^{}(?:\\s+Risk)?$",regex::escape(s)),"$options":"i"}})).collect::<Vec<_>>();
         // Provider scope and other filters still apply; severity never excludes Wiz.
         ors.push(Bson::Document(doc! {"source.provider":"wiz"}));
+        // The Hacker News is editorial news without a severity rating.
+        ors.push(Bson::Document(doc! {"source.provider":"the_hacker_news"}));
         if include_unknown {
             ors.push(Bson::Document(doc! {"severity":{"$exists":false}}));
             ors.push(Bson::Document(doc! {"severity":Bson::Null}));

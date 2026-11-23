@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "_id": "the_hacker_news:2026-11-example-research",
+  "code": "2026-11-example-research",
+  "title": "Example security research",
+  "source": {
+    "provider": "the_hacker_news",
+    "url": "https://thehackernews.com/",
+    "detail_url": "https://thehackernews.com/2026/11/example-research.html"
+  },
+  "published_at": "2026-11-23T13:22:00Z",
+  "updated_at": "2026-11-23T13:22:20Z",
+  "observed_at": "2026-11-23T14:00:00Z",
+  "cve_ids": ["CVE-2026-12345"],
+  "details": {
+    "content": "The complete first paragraph.\nThe complete second paragraph, beyond the RSS excerpt.",
+    "summary": "A truncated RSS summary...",
+    "author": "Example Researcher",
+    "categories": ["Security", "Research"],
+    "reference_links": ["https://example.org/research"]
+  }
+}

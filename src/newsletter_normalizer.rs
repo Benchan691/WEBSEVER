@@ -7,6 +7,9 @@ mod splunk;
 #[cfg(test)]
 mod wiz;
 
+#[cfg(test)]
+mod the_hacker_news;
+
 const ORDER: [&str; 12] = [
     "title",
     "collection",
@@ -893,6 +896,37 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             }
             affected_table = splunk::product_status(details);
         }
+        "the_hacker_news" => {
+            overview = first(details, &null, &["content", "summary"]);
+            severity.clear();
+            show_severity = false;
+            affected.clear();
+            show_affected = false;
+            recommendations.clear();
+            show_recommendations = false;
+            let blocks: Vec<Value> = overview
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| json!({"kind":"paragraph", "text":line}))
+                .collect();
+            extras.insert("overview_blocks".into(), json!(blocks));
+            let rows: Vec<Value> = [
+                ("Author", &details["author"]),
+                ("Topics", &details["categories"]),
+                ("Published (UTC)", &document["published_at"]),
+                ("Updated (UTC)", &document["updated_at"]),
+            ]
+            .into_iter()
+            .filter_map(|(label, value)| {
+                let value = values(value).join(", ");
+                (!value.is_empty()).then(|| json!([label, value]))
+            })
+            .collect();
+            if !rows.is_empty() {
+                table = json!({"headers":["Article information", "Details"], "rows":rows});
+            }
+        }
         "wiz" => {
             overview = first(details, &null, &["content", "summary"]);
             // Wiz impact and editorial status describe the incident, not its severity.
@@ -1210,6 +1244,10 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
         labels["overview"] = json!("Article:");
         labels["affected"] = json!("Targeted technologies:");
     }
+    if source == "the_hacker_news" {
+        labels["overview"] = json!("Article:");
+        score.clear();
+    }
     if title.is_empty() {
         title = "Security Advisory".into();
     }
@@ -1262,6 +1300,7 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             | "qianxin"
             | "ransomwarelive"
             | "splunk"
+            | "the_hacker_news"
             | "wiz"
             | "zeroday"
             | "zimbra"

@@ -56,6 +56,7 @@ fn source_name(source: &str) -> String {
         "paloalto" => "Palo Alto Networks",
         "qianxin" => "QiAnXin",
         "splunk" => "Splunk",
+        "the_hacker_news" => "The Hacker News",
         "wiz" => "Wiz Cloud Threat Landscape",
         "zimbra" => "Zimbra",
         _ => source,

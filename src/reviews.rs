@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 mod search_tests;
 
+#[cfg(test)]
+mod the_hacker_news_tests;
+
 const LEGACY_SOURCES: &[&str] = &[
     "avd",
     "cnvd",
@@ -301,6 +304,8 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
             .collect::<Vec<_>>();
         // Wiz incidents participate regardless of severity selections.
         severity.push(Bson::Document(doc! {"source.provider":"wiz"}));
+        // Editorial articles do not have a source severity rating.
+        severity.push(Bson::Document(doc! {"source.provider":"the_hacker_news"}));
         if include_unknown {
             severity.extend([
                 Bson::Document(doc! {"severity":{"$exists":false}}),
@@ -399,8 +404,11 @@ fn severity(document: &Document) -> String {
 }
 pub(crate) fn cve_id(document: &Document) -> String {
     let value = db::bson_json(document);
-    if value.pointer("/source/provider").and_then(Value::as_str) == Some("wiz") {
-        // A Wiz code is a UUID, whose numeric groups can resemble a bare CVE.
+    if matches!(
+        value.pointer("/source/provider").and_then(Value::as_str),
+        Some("wiz" | "the_hacker_news")
+    ) {
+        // News identifiers are not CVEs, even when their numeric groups resemble one.
         let re = Regex::new(r"(?i)^CVE-\d{4}-\d{4,}$").unwrap();
         return value["cve_ids"]
             .as_array()
@@ -902,7 +910,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         let selected: Vec<Value> = rows
             .into_iter()
             .filter(|r| {
-                if r["source"] == "wiz" {
+                if matches!(r["source"].as_str(), Some("wiz" | "the_hacker_news")) {
                     return seen.insert(r["selection_id"].as_str().unwrap_or("").to_owned());
                 }
                 let id = r["cve_id"].as_str().unwrap_or("");
