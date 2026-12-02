@@ -115,10 +115,14 @@ switch (env.PILOT_MONGO_ACTION) {
         if (result.ok !== 1 || result.writeConcernError || result.writeErrors?.length) {
             throw Error("Cannot confirm the handover marker on both replicas.");
         }
-        // The current primary relinquishes primary eligibility with an ordinary reconfig.
-        for (const member of cfg.members) member.priority = member.host === peerName ? 1 : 0;
+        // MongoDB rejects an ordinary reconfiguration that makes the current primary
+        // ineligible. Prefer the rebuilt peer, then relinquish leadership normally.
+        for (const member of cfg.members) member.priority = member.host === peerName ? 2 : 1;
         cfg.version++;
         command({replSetReconfig:cfg});
+        if (command({hello:1}).isWritablePrimary) {
+            command({replSetStepDown:90, secondaryCatchUpPeriodSecs:10});
+        }
         break;
     }
     case "sealed-point": {
