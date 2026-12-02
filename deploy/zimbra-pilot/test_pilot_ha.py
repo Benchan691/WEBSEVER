@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 loader = importlib.machinery.SourceFileLoader("pilot_ha", str(Path(__file__).with_name("pilot-ha")))
@@ -17,9 +18,9 @@ class SimulatedHost:
         self.primary = {"protocol": 1, "db_reachable": True, "writable": True, "web": False,
                         "replication": "Both copies current", "maintenance": False}
         self.primary_https = False
-        self.vcenter = False
         self.local = {"recoverable": True, "writable": False, "replication": "Local secondary"}
         self.approvals = {"primary": True, "standby": False}
+        self.fence_available = True
         self.calls = []
 
     def peer_health(self):
@@ -28,17 +29,18 @@ class SimulatedHost:
     def local_health(self):
         return self.local
 
-    def https_ready(self):
-        return self.primary_https or self.approvals["standby"]
+    def https_ready(self, node):
+        return self.approvals[node] and (node == "standby" or self.primary_https)
 
-    def vcenter_proof(self):
-        self.calls.append("vcenter")
-        return self.vcenter
+    def replication_fence(self, action):
+        self.calls.append("replication:" + action)
+        if not self.fence_available:
+            raise ha.Unavailable("Simulated firewall outage.")
 
     def peer(self, operation, **kwargs):
         self.calls.append(operation)
         return {"ha-fence": "fenced", "restart-web": "restarted", "ha-start": "ready",
-                "ha-return": "ready"}.get(operation, "")
+                "ha-return": "ready", "ha-rejoin-ready": "fenced-rejoin-ready"}.get(operation, "")
 
     def storage(self, operation, **kwargs):
         self.calls.append(operation)
@@ -68,6 +70,12 @@ class FailoverTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.peer = SimulatedHost()
         self.controller = ha.Controller(Path(self.temp.name), {}, self.peer)
+        self.current = 100 * ha.NANOSECONDS
+        self.boot = "standby-boot"
+        self.addCleanup(patch.stopall)
+        patch.object(ha, "boottime", side_effect=lambda: self.current).start()
+        patch.object(ha, "boot_id", side_effect=lambda: self.boot).start()
+        self.controller.save(self.controller.state())
 
     def run_checks(self, count):
         for _ in range(count):
@@ -110,22 +118,41 @@ class FailoverTests(unittest.TestCase):
         self.assertNotIn("ha-fence", self.peer.calls)
         self.assertIn("consistent local MongoDB", self.controller.status()["alerts"][-1]["message"])
 
-    def test_unknown_vcenter_state_cannot_allow_takeover(self):
+    def test_missing_lease_record_blocks_unreachable_primary_takeover(self):
         self.arm()
         self.peer.primary = None
         self.run_checks(4)
         self.assertNotIn("recover", self.peer.calls)
         self.assertEqual(self.controller.status()["active_host"], "primary")
-        self.assertEqual(self.controller.status()["isolation"], "Unverified")
+        self.assertIn("No verified primary lease", self.controller.status()["alerts"][-1]["message"])
 
-    def test_confirmed_power_off_allows_takeover(self):
+    def test_unreachable_primary_requires_lease_expiry_and_replication_fence(self):
         self.arm()
+        self.assertTrue(self.controller.grant_primary_lease())
         self.peer.primary = None
-        self.peer.vcenter = True
         self.run_checks(3)
+        self.assertFalse(self.controller.grant_primary_lease())
+        self.assertEqual(self.controller.status()["isolation"], "Waiting for primary lease to expire")
+        self.assertNotIn("recover", self.peer.calls)
+        self.current += ha.ISOLATION_SECONDS * ha.NANOSECONDS
+        self.peer.fence_available = False
+        self.run_checks(1)
+        self.assertNotIn("recover", self.peer.calls)
+        self.peer.fence_available = True
+        self.run_checks(1)
         self.assertIn("recover", self.peer.calls)
+        self.assertLess(self.peer.calls.index("replication:restore"), self.peer.calls.index("recover"))
         self.assertNotIn("ha-fence", self.peer.calls)
         self.assertEqual(self.controller.status()["active_host"], "standby")
+        self.assertFalse(self.controller.grant_primary_lease())
+
+    def test_standby_reboot_still_waits_out_any_previous_grant(self):
+        self.assertTrue(self.controller.grant_primary_lease())
+        self.boot = "standby-rebooted"
+        self.current = 2 * ha.NANOSECONDS
+        self.assertFalse(self.controller.primary_lease_expired())
+        self.current = ha.ISOLATION_SECONDS * ha.NANOSECONDS
+        self.assertTrue(self.controller.primary_lease_expired())
 
     def test_quorum_loss_with_healthy_web_pauses_promotion(self):
         self.arm()
@@ -177,14 +204,22 @@ class FailoverTests(unittest.TestCase):
         self.assertLess(calls.index("handover-db"), calls.index("ha-return"))
         self.assertLess(calls.index(("standby", False)), calls.index(("primary", True)))
 
-    def test_power_proof_requires_fresh_connected_vm_runtime_and_identity(self):
-        runtime = {"connectionState": "connected", "hostConnectionState": "connected",
-                   "powerState": "poweredOff", "vmFailoverInProgress": False}
-        self.assertTrue(ha.verified_power_off(runtime, "vm-uuid", "vm-uuid"))
-        self.assertFalse(ha.verified_power_off(runtime, "different", "vm-uuid"))
-        for key in runtime:
-            with self.subTest(key=key):
-                self.assertFalse(ha.verified_power_off({**runtime, key: None}, "vm-uuid", "vm-uuid"))
+    def test_handback_allows_leases_after_standby_writers_stop(self):
+        state = self.controller.state()
+        state["owner"] = "standby"
+        self.controller.advance(state, "returning")
+        self.assertFalse(self.controller.grant_primary_lease())
+        self.controller.advance(state, "returning_web")
+        self.assertTrue(self.controller.grant_primary_lease())
+
+    def test_replication_rejoin_requires_fresh_fenced_primary(self):
+        self.arm()
+        with self.assertRaises(ha.Unavailable):
+            self.controller.allow_primary_rejoin()
+        self.controller.request("standby")
+        self.run_checks(1)
+        self.controller.allow_primary_rejoin()
+        self.assertEqual(self.peer.calls[-2:], ["ha-rejoin-ready", "replication:open"])
 
 
 if __name__ == "__main__":

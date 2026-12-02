@@ -148,6 +148,10 @@ switch (env.PILOT_MONGO_ACTION) {
     }
     case "sealed-point": {
         const result = command({replSetGetStatus:1});
+        const concern = command({getDefaultRWConcern:1, inMemory:true}).defaultWriteConcern;
+        if (concern?.w !== "majority" || concern.j !== true) {
+            throw Error("The old replica set must confirm writes on both disks.");
+        }
         const head = mongo.getDB("local").getCollection("oplog.rs").find().sort({$natural:-1}).limit(1).toArray()[0];
         if (result.myState !== 2 || !head?.ts ||
                 EJSON.stringify(result.optimes.appliedOpTime.ts) !== EJSON.stringify(head.ts) ||

@@ -376,6 +376,13 @@ case "${1:-}" in
             fail "The returning host must use a fresh replica volume."
         printf '%s\n' fenced-rejoin-ready
         ;;
+    fence-replica)
+        container="$(pilot_compose ps -q mongo)"
+        [[ "$container" =~ ^[[:xdigit:]]{12,64}$ ]] ||
+            fail "Could not identify the running pilot MongoDB replica."
+        # A reboot during recovery must never bring back the sealed replica.
+        docker update --restart=no "$container" >&2
+        ;;
     handover-ready)
         pilot_start_allowed && pilot_mongo_ready && status_matches allReady && printf '%s\n' ready
         ;;

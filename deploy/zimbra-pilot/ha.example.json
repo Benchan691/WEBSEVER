@@ -7,6 +7,8 @@
   "health_url": "https://pilot.example.ts.net/healthz",
   "primary_label": "Primary",
   "standby_label": "Standby",
+  "primary_ingress_host": "testnews-primary",
+  "standby_ingress_host": "testnews-standby",
   "tailnet": "example.com",
   "service": "svc:example-pilot",
   "primary_device": "replace-with-primary-connector-node-id",
@@ -14,12 +16,8 @@
   "tailscale_client_id": "replace-with-oauth-client-id",
   "tailscale_secret_file": "/opt/zimbra-pilot/tailscale-oauth.secret",
   "tailscale_tags": "tag:example-pilot",
-  "vcenter": {
-    "host": "vcenter.example.com",
-    "user": "readonly@example.com",
-    "password_file": "/opt/zimbra-pilot/vcenter.password",
-    "vm_id": "vm-0000",
-    "instance_uuid": "11111111-2222-3333-4444-555555555555",
-    "ca_file": "/opt/zimbra-pilot/vcenter-ca.pem"
+  "primary_lease": {
+    "address": "100.64.0.1",
+    "token_file": "/opt/zimbra-pilot/private/primary-lease.token"
   }
 }

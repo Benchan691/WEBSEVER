@@ -113,6 +113,7 @@ services:
   ingress:
     profiles: [https]
     image: ${PILOT_INGRESS_IMAGE:?Set the pilot ingress image}
+    hostname: ${PILOT_INGRESS_HOSTNAME:-testnews}
     restart: "no"
     volumes:
       - ./ingress.conf:/etc/nginx/conf.d/default.conf:ro

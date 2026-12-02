@@ -20,14 +20,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from pilot_lease import (
+    ISOLATION_SECONDS, LEASE_SECONDS, NANOSECONDS, NoRedirect, atomic_json, boot_id, boottime,
+)
+
 
 class Unavailable(Exception):
     """An action could not be verified."""
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 HTTPS = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -39,24 +38,6 @@ BOOT_GRANT = Path("/run/zimbra-pilot-active")
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-
-
-def atomic_json(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            json.dump(data, handle)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.replace(temp, path)
-            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        finally:
-            temp.unlink(missing_ok=True)
 
 
 def set_role(home, role):
@@ -96,15 +77,6 @@ def secret(path):
     if not result or any(ord(char) < 32 for char in result):
         raise Unavailable("A controller credential is missing or malformed.")
     return result
-
-
-def verified_power_off(runtime, instance_uuid, expected_uuid):
-    return (isinstance(instance_uuid, str) and isinstance(expected_uuid, str)
-            and bool(expected_uuid) and instance_uuid.lower() == expected_uuid.lower()
-            and runtime.get("connectionState") == "connected"
-            and runtime.get("hostConnectionState") == "connected"
-            and runtime.get("powerState") == "poweredOff"
-            and runtime.get("vmFailoverInProgress") is False)
 
 
 class Host:
@@ -174,43 +146,71 @@ class Host:
         except (Unavailable, ValueError):
             return {}
 
-    def https_ready(self):
+    def https_ready(self, node):
         try:
+            expected = self.config[f"{node}_ingress_host"]
             url = urllib.parse.urlsplit(self.config["health_url"])
             if url.scheme != "https" or url.username or url.password:
                 return False
             with HTTPS.open(self.config["health_url"], timeout=5) as response:
-                return response.status == 200
-        except (OSError, ValueError):
+                return response.status == 200 and response.headers.get("X-Testnews-Node") == expected
+        except (OSError, KeyError, ValueError):
             return False
 
-    def vcenter_proof(self):
-        if not self.config.get("vcenter"):
-            return False
-        # Bound pyVmomi in a separate process so a stuck vCenter cannot stop the monitor.
+    def replication_fence(self, action):
+        """Drop the old pair's traffic before Docker DNAT and SNAT on the standby."""
+        marker = self.home / "state/replication-fenced"
+        if action != "close" and not marker.exists():
+            if action in ("boot", "open"):
+                return
+            raise Unavailable("The standby MongoDB isolation record is missing.")
+        local = ipaddress.IPv4Address(self.config["listen"])
+        peer = ipaddress.IPv4Address(self.config["primary_lease"]["address"])
+        tailnet = ipaddress.IPv4Network("100.64.0.0/10")
+        if local not in tailnet or peer not in tailnet or local == peer:
+            raise Unavailable("MongoDB isolation requires distinct pilot Tailscale addresses.")
+        table = "zimbra_pilot_replication"
+        reset = ""
         try:
-            return self.command(["./pilot-ha", "vcenter-probe"], timeout=12) == "poweredOff"
+            self.command(["nft", "list", "table", "inet", table], timeout=4)
+            reset = f"delete table inet {table}\n"
         except Unavailable:
-            return False
-
-    def vcenter_probe(self):
-        from pyVim.connect import Disconnect, SmartConnect
-        from pyVmomi import vim
-
-        cfg = self.config["vcenter"]
-        context = ssl.create_default_context(cafile=cfg.get("ca_file"))
-        service = SmartConnect(host=cfg["host"], user=cfg["user"],
-                               pwd=secret(cfg["password_file"]), sslContext=context)
-        try:
-            vm = vim.VirtualMachine(cfg["vm_id"], service._stub)
-            runtime = vm.runtime
-            observed = {"connectionState": runtime.connectionState,
-                        "hostConnectionState": runtime.host.runtime.connectionState if runtime.host else None,
-                        "powerState": runtime.powerState,
-                        "vmFailoverInProgress": bool(runtime.vmFailoverInProgress)}
-            return verified_power_off(observed, vm.config.instanceUuid, cfg["instance_uuid"])
-        finally:
-            Disconnect(service)
+            if action == "open":
+                # Removing a missing table is safe, but an inaccessible firewall is not.
+                self.command(["nft", "list", "tables"], timeout=4)
+        if action == "open":
+            if reset:
+                self.command(["nft", "delete", "table", "inet", table], timeout=4)
+            marker.unlink()
+            fd = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return
+        if action == "close":
+            atomic_json(marker, {"primary": str(peer), "standby": str(local)})
+        elif read_json(marker, {}) != {"primary": str(peer), "standby": str(local)}:
+            raise Unavailable("The MongoDB isolation record does not match the pilot addresses.")
+        rules = f"""table inet {table} {{
+    chain from_primary {{
+        type filter hook prerouting priority -310; policy accept;
+        iifname "tailscale0" ip saddr {peer} ip daddr {local} tcp dport 27117 counter drop
+        iifname "tailscale0" ip saddr {peer} ip daddr {local} tcp sport 27117 counter drop
+    }}
+    chain to_primary {{
+        type filter hook postrouting priority 90; policy accept;
+        oifname "tailscale0" ip daddr {peer} tcp dport 27117 counter drop
+        oifname "tailscale0" ip daddr {peer} tcp sport 27117 counter drop
+    }}
+}}
+"""
+        with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent) as handle:
+            handle.write(reset + rules)
+            handle.flush()
+            self.command(["nft", "-f", handle.name], timeout=6)
+        if action == "close":
+            self.storage("fence-replica")
 
     def token(self):
         if self.config.get("tailscale_token_file"):
@@ -271,6 +271,7 @@ class Controller:
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.state_file = self.directory / "ha-state.json"
         self.settings_file = self.directory / "ha-settings.json"
+        self.lease_file = self.directory / "ha-primary-lease.json"
 
     @contextlib.contextmanager
     def lock(self, name, nonblocking=False):
@@ -283,7 +284,32 @@ class Controller:
         return read_json(self.state_file, STATE)
 
     def save(self, state):
-        atomic_json(self.state_file, state)
+        # A grant either happens before a transition is persisted or sees its new phase.
+        with self.lock("ha-primary-lease"):
+            atomic_json(self.state_file, state)
+
+    def grant_primary_lease(self):
+        with self.lock("ha-primary-lease"):
+            if not self.state_file.exists():
+                return False
+            state = self.state()
+            normal = state["owner"] == "primary" and state["phase"] == "stable"
+            returning = (state["owner"] == "standby"
+                         and state["phase"] in ("returning_web", "returning_https"))
+            if not (normal or returning):
+                return False
+            atomic_json(self.lease_file, {"boot_id": boot_id(), "granted_at": boottime()})
+            return True
+
+    def primary_lease_expired(self):
+        grant = read_json(self.lease_file, {})
+        if not grant.get("boot_id") or type(grant.get("granted_at")) is not int:
+            raise Unavailable("No verified primary lease is on record. Takeover is blocked.")
+        current = boottime()
+        last_grant = grant["granted_at"] if grant["boot_id"] == boot_id() else 0
+        if not 0 <= last_grant <= current:
+            raise Unavailable("The last primary lease time could not be verified.")
+        return current - last_grant >= ISOLATION_SECONDS * NANOSECONDS
 
     def settings(self):
         data = read_json(self.settings_file, SETTINGS)
@@ -342,6 +368,15 @@ class Controller:
             if self.host.peer("ha-start", timeout=55) != "ready":
                 raise Unavailable("The primary did not confirm startup.")
 
+    def allow_primary_rejoin(self):
+        with self.lock("ha-transition"):
+            state = self.state()
+            if state["owner"] != "standby" or state["phase"] != "stable" or state.get("requested"):
+                raise Unavailable("Prepare the primary replica while the standby is stable and active.")
+            if self.host.peer("ha-rejoin-ready", timeout=15) != "fenced-rejoin-ready":
+                raise Unavailable("The returning primary did not confirm a fresh, fenced replica.")
+            self.host.replication_fence("open")
+
     def advance(self, state, phase):
         state["phase"] = phase
         self.save(state)
@@ -353,24 +388,25 @@ class Controller:
                 return
             if local.get("recoverable") is not True:
                 raise Unavailable("Takeover blocked because a consistent local MongoDB copy is unavailable.")
-            if peer is None and not self.host.vcenter_proof():
-                state["isolation"] = "Unverified"
-                raise Unavailable("Primary is unreachable and isolation could not be confirmed.")
             self.host.approval("primary")
             self.host.approval("standby")
-            state["isolation"] = "Primary startup suspended while isolation is checked"
+            state["isolation"] = "Primary lease renewal suspended"
             self.advance(state, "isolating")
         if state["phase"] == "isolating":
             if peer is not None:
                 if self.host.peer("ha-fence", timeout=50) != "fenced":
                     raise Unavailable("The primary did not confirm that the pilot was stopped.")
-                state["isolation"] = "Pilot stopped and fenced on the primary host"
-            elif self.host.vcenter_proof():
-                state["isolation"] = "Primary VM powered off, confirmed by vCenter"
+                proof = "Primary pilot stopped"
+            elif self.primary_lease_expired():
+                proof = "Primary lease expired"
             else:
-                raise Unavailable("Primary is unreachable and isolation could not be confirmed.")
+                state["isolation"] = "Waiting for primary lease to expire"
+                return
+            self.host.replication_fence("close")
+            state["isolation"] = proof + " and old MongoDB replication blocked"
             self.advance(state, "recovering")
         if state["phase"] == "recovering":
+            self.host.replication_fence("restore")
             self.host.storage("recover", timeout=240)
             self.advance(state, "booting")
         if state["phase"] == "booting":
@@ -388,7 +424,7 @@ class Controller:
             self.host.advertise()
             self.advance(state, "standby_https")
         if state["phase"] == "standby_https":
-            if not self.host.https_ready():
+            if not self.host.https_ready("standby"):
                 raise Unavailable("The standby is ready locally, waiting for private HTTPS routing.")
             state["owner"] = "standby"
             state["requested"] = None
@@ -419,22 +455,23 @@ class Controller:
             self.host.peer("ha-advertise")
             self.advance(state, "returning_https")
         if state["phase"] == "returning_https":
-            if not self.host.https_ready():
+            if not self.host.https_ready("primary"):
                 raise Unavailable("Waiting for private HTTPS routing to the primary.")
             self.host.peer("ha-crawler-start", timeout=20)
             state.update(owner="primary", requested=None, https_failures=0, mongo_failures=0,
-                         restart_attempted=False, isolation="No isolation requested")
+                         peer_failures=0, restart_attempted=False, isolation="No isolation requested")
             self.alert(state, "Planned handback to the primary complete.")
             self.advance(state, "stable")
 
     def primary_tick(self, state, peer, healthy, mode, threshold):
         if peer and peer.get("maintenance") is True:
-            state["https_failures"] = state["mongo_failures"] = 0
+            state["https_failures"] = state["mongo_failures"] = state["peer_failures"] = 0
             return
         was_down = state.get("https_failures", 0) >= threshold
         writable = peer is not None and peer.get("writable") is True
         state["https_failures"] = 0 if healthy else state.get("https_failures", 0) + 1
         state["mongo_failures"] = 0 if writable else state.get("mongo_failures", 0) + 1
+        state["peer_failures"] = 0 if peer else state.get("peer_failures", 0) + 1
         if not writable and state["mongo_failures"] == threshold:
             self.alert(state, "Primary MongoDB write quorum is unavailable.")
         if (peer and peer.get("db_reachable") is False
@@ -448,6 +485,8 @@ class Controller:
         if state["https_failures"] == threshold:
             self.alert(state, "Primary HTTPS failed the configured number of checks.")
         if state["https_failures"] < threshold or mode != "automatic":
+            return
+        if peer is None and state["peer_failures"] < threshold:
             return
         if peer and peer.get("web") is True:
             self.alert(state, "Primary web is ready locally. Check private HTTPS routing.")
@@ -492,12 +531,12 @@ class Controller:
                         self.host.ready()
                         self.host.advertise()
                         self.host.storage("crawler-start", timeout=20)
-                    if local.get("writable") is not True or not self.host.https_ready():
+                    if local.get("writable") is not True or not self.host.https_ready("standby"):
                         self.alert(state, "Active standby health degraded. Automatic failback is disabled.")
                 else:
                     with ThreadPoolExecutor(max_workers=2) as probes:
                         peer_probe = probes.submit(self.host.peer_health)
-                        web_probe = probes.submit(self.host.https_ready)
+                        web_probe = probes.submit(self.host.https_ready, "primary")
                         peer = peer_probe.result()
                         healthy = web_probe.result()
                     state["replication"] = peer.get("replication", "Unknown") if peer else "Primary unreachable"
@@ -530,16 +569,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def authorized(self):
+    def authorized(self, token_path):
         try:
             supplied = self.headers.get("Authorization", "").encode()
-            expected = ("Bearer " + secret(self.controller.config["token_file"])).encode()
+            expected = ("Bearer " + secret(token_path)).encode()
             return len(expected) >= 39 and hmac.compare_digest(expected, supplied)
-        except (OSError, KeyError, Unavailable):
+        except (OSError, TypeError, Unavailable):
             return False
 
     def do_GET(self):
-        if not self.authorized():
+        if not self.authorized(self.controller.config.get("token_file")):
             return self.reply(401, {"error": "Authorization required."})
         if self.path != "/v1/status":
             return self.reply(404, {"error": "Unknown failover resource."})
@@ -549,7 +588,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(503, {"error": "Failover status is unavailable."})
 
     def do_PUT(self):
-        if not self.authorized():
+        if not self.authorized(self.controller.config.get("token_file")):
             return self.reply(401, {"error": "Authorization required."})
         if self.path != "/v1/settings":
             return self.reply(404, {"error": "Unknown failover resource."})
@@ -566,6 +605,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError, KeyError, Unavailable):
             return self.reply(503, {"error": "Standby settings or Tailscale approval are unavailable."})
         return self.reply(200, result)
+
+    def do_POST(self):
+        if self.path != "/internal/primary-lease":
+            return self.reply(404, {"error": "Unknown failover resource."})
+        lease = self.controller.config.get("primary_lease", {})
+        if (self.client_address[0] != lease.get("address")
+                or not self.authorized(lease.get("token_file"))):
+            return self.reply(401, {"error": "Authorization required."})
+        if self.headers.get("Content-Length") not in (None, "0") or "Transfer-Encoding" in self.headers:
+            return self.reply(400, {"error": "The lease request has no body."})
+        try:
+            if not self.controller.grant_primary_lease():
+                return self.reply(409, {"error": "Primary lease suspended."})
+        except (OSError, ValueError, KeyError):
+            return self.reply(503, {"error": "Primary lease state is unavailable."})
+        return self.reply(200, {"valid_for": LEASE_SECONDS})
 
 
 def daemon(controller):
@@ -597,7 +652,8 @@ def main():
     commands.add_parser("daemon")
     commands.add_parser("status")
     commands.add_parser("start-primary")
-    commands.add_parser("vcenter-probe")
+    commands.add_parser("allow-rejoin")
+    commands.add_parser("restore-replication-fence")
     commands.add_parser("switch-to").add_argument("target", choices=["primary", "standby"])
     commands.add_parser("maintenance").add_argument("mode", choices=["on", "off"])
     args = parser.parse_args()
@@ -606,13 +662,11 @@ def main():
     controller = Controller(home, config)
     if args.command == "daemon":
         daemon(controller)
-    elif args.command == "vcenter-probe":
-        try:
-            if not controller.host.vcenter_probe():
-                return 1
-        except Exception:
-            return 1
-        print("poweredOff")
+    elif args.command == "allow-rejoin":
+        controller.allow_primary_rejoin()
+        print("New primary replica may join.")
+    elif args.command == "restore-replication-fence":
+        controller.host.replication_fence("boot")
     elif args.command == "status":
         print(json.dumps(controller.status(), indent=2))
     elif args.command == "start-primary":

@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore the Testnews standby-only MongoDB isolation rules
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=docker.service snap.docker.dockerd.service zimbra-pilot-ha.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/zimbra-pilot
+ExecStart=/opt/zimbra-pilot/pilot-ha restore-replication-fence
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

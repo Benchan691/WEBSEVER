@@ -1,0 +1,5 @@
+{
+  "url": "https://100.64.0.2:19102/internal/primary-lease",
+  "ca_file": "/opt/zimbra-pilot/private/ha-ca.pem",
+  "token_file": "/opt/zimbra-pilot/private/primary-lease.token"
+}
