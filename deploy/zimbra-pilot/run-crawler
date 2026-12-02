@@ -15,4 +15,5 @@ if (( $# == 0 )); then
     set -- catch-up --days 2 --limit 50
 fi
 pilot_store_crawler
-pilot_compose run --rm --no-deps -T crawler "$@"
+export COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}"
+pilot_compose --profile crawler run --rm --no-deps -T crawler "$@"
