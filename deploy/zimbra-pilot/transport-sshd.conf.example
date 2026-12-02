@@ -1,0 +1,25 @@
+Port 19222
+ListenAddress @PRIMARY_ADDRESS@
+AddressFamily inet
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/zimbra-pilot-transport/sshd.pid
+
+AllowUsers root@@STANDBY_ADDRESS@
+PermitRootLogin forced-commands-only
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM yes
+AuthorizedKeysFile @PILOT_HOME@/transport-authorized-key
+ForceCommand /usr/bin/env PILOT_HOME=@PILOT_HOME@ @PILOT_HOME@/remote-control
+
+DisableForwarding yes
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+MaxSessions 1
+LoginGraceTime 15
+PrintMotd no
+LogLevel VERBOSE
