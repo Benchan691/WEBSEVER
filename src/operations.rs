@@ -8,6 +8,8 @@ use futures::TryStreamExt;
 use mongodb::bson::{self, Bson, doc};
 use serde_json::{Value, json};
 
+mod failover;
+
 const CATALOG: &[(&str, &str, &str)] = &[
     ("title", "Title", "The advisory or vulnerability title."),
     (
@@ -283,6 +285,9 @@ async fn health(state: &AppState, ctx: &ReqCtx) -> Value {
     json!({"generated_at":now.to_rfc3339(),"scheduler":{"alive":alive,"last_tick_at":last.map(|v|v.to_string()).unwrap_or_default(),"hostname":heartbeat.as_ref().map(|v|db::string(v,"hostname")).unwrap_or_default(),"pid":heartbeat.as_ref().and_then(|v|v.get_i64("pid").ok()),"retention":heartbeat.as_ref().and_then(|v|v.get_document("retention").ok()).map(db::bson_json).unwrap_or(json!({})),"zimbra":zimbra_status},"newsletter_records":{"monthly_reset_enabled":monthly,"next_reset_at":monthly.then(|| record_month(now).1.to_rfc3339()),"timezone":"Asia/Hong_Kong"},"reports":reports,"newsletters":newsletters})
 }
 pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
+    if ctx.path == "/api/operations/failover" {
+        return Some(failover::handle(state, ctx).await);
+    }
     if ctx.path == "/api/operations/newsletter-records/reset" && ctx.method == Method::POST {
         if !ctx.is_top_admin(state) {
             return Some(view::error(
@@ -324,7 +329,12 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         });
     }
     if ctx.path == "/operations" && ctx.method == Method::GET {
-        return Some(render(state, ctx, "operations/index.html", json!({})));
+        return Some(render(
+            state,
+            ctx,
+            "operations/index.html",
+            json!({"failover_enabled":failover::enabled()}),
+        ));
     }
     if ctx.path == "/api/operations/health" && ctx.method == Method::GET {
         return Some(view::json_response(

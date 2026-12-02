@@ -6,6 +6,9 @@
     let resettingNewsletterRecords = false;
     let newsletterRowCount = 0;
     const editorState = { data: null, currentSource: '', dirty: false, previewToken: 0, commonBound: false };
+    const failoverTab = document.getElementById('failover-tab');
+    const failoverForm = document.getElementById('failover-form');
+    const failoverState = { revision: null, dirty: false, busy: false, stale: false };
 
     function showMessage(text, type) {
         const box = document.getElementById('message');
@@ -558,6 +561,88 @@
             });
     }
 
+    function setFailoverMessage(message, style) {
+        const container = document.getElementById('failover-message');
+        container.className = 'small mt-3 mb-0 text-' + style;
+        container.textContent = message;
+    }
+
+    function renderFailover(data, reloadPolicy) {
+        document.getElementById('failover-host').textContent = data.active_host || '—';
+        document.getElementById('failover-replication').textContent = data.replication || '—';
+        document.getElementById('failover-check').textContent = formatTime(data.last_check, 'Asia/Hong_Kong');
+        document.getElementById('failover-isolation').textContent = data.isolation || '—';
+
+        const rows = document.getElementById('failover-alerts');
+        rows.replaceChildren();
+        (data.alerts || []).forEach(function (alert) {
+            const row = document.createElement('li');
+            row.className = 'list-group-item';
+            const time = document.createElement('time');
+            time.dateTime = alert.at;
+            time.className = 'me-3 text-muted small';
+            time.textContent = formatTime(alert.at, 'Asia/Hong_Kong');
+            row.append(time, document.createTextNode(alert.message));
+            rows.appendChild(row);
+        });
+        document.getElementById('failover-alert-empty').classList.toggle('d-none', rows.children.length > 0);
+
+        if (reloadPolicy || !failoverState.dirty) {
+            document.getElementById('failover-mode').value = data.settings.mode;
+            document.getElementById('failover-threshold').value = data.settings.failure_threshold;
+            failoverState.revision = data.settings.revision;
+            failoverState.dirty = false;
+        }
+    }
+
+    function setFailoverFields() {
+        document.getElementById('failover-fields').disabled = failoverState.busy
+            || failoverState.stale || failoverState.revision === null;
+    }
+
+    async function loadFailover(reloadPolicy) {
+        if (failoverState.busy) return;
+        failoverState.busy = true;
+        try {
+            const data = await requestJson(failoverForm.dataset.url, { cache: 'no-store' });
+            const recovered = failoverState.stale;
+            renderFailover(data, reloadPolicy);
+            failoverState.stale = false;
+            if (reloadPolicy || recovered) setFailoverMessage('', 'muted');
+        } catch (error) {
+            failoverState.stale = true;
+            setFailoverMessage(error.message || t('Unable to load standby status.'), 'danger');
+        } finally {
+            failoverState.busy = false;
+            setFailoverFields();
+        }
+    }
+
+    async function saveFailover(event) {
+        event.preventDefault();
+        if (failoverState.busy || failoverState.stale || failoverState.revision === null) return;
+        failoverState.busy = true;
+        setFailoverFields();
+        try {
+            const data = await requestJson(failoverForm.dataset.url, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mode: document.getElementById('failover-mode').value,
+                    failure_threshold: document.getElementById('failover-threshold').valueAsNumber,
+                    revision: failoverState.revision,
+                }),
+            });
+            renderFailover(data, true);
+            setFailoverMessage(t('Failover policy saved on the standby.'), 'success');
+        } catch (error) {
+            setFailoverMessage(error.message || t('Unable to save failover policy.'), 'danger');
+        } finally {
+            failoverState.busy = false;
+            setFailoverFields();
+        }
+    }
+
     document.getElementById('templates-tab').addEventListener('shown.bs.tab', function () {
         if (!templatesLoaded) loadTemplates();
     });
@@ -565,7 +650,9 @@
         if (!sourceListLoaded) loadSourceList();
     });
     document.getElementById('refresh-btn').addEventListener('click', function () {
-        if (document.getElementById('templates-tab').classList.contains('active')) {
+        if (failoverTab && failoverTab.classList.contains('active')) {
+            loadFailover(true);
+        } else if (document.getElementById('templates-tab').classList.contains('active')) {
             loadTemplates();
         } else if (document.getElementById('source-list-tab').classList.contains('active')) {
             loadSourceList();
@@ -578,6 +665,14 @@
         resetNewsletterRecords({all: true});
     });
     setupNewsletterPreview();
+    if (failoverTab) {
+        failoverTab.addEventListener('shown.bs.tab', function () { loadFailover(false); });
+        failoverForm.addEventListener('input', function () { failoverState.dirty = true; });
+        failoverForm.addEventListener('submit', saveFailover);
+        setInterval(function () {
+            if (failoverTab.classList.contains('active')) loadFailover(false);
+        }, refreshMs);
+    }
     loadHealth();
     setInterval(loadHealth, refreshMs);
 })();

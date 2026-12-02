@@ -25,9 +25,55 @@
         <li class="nav-item" role="presentation">
             <button class="nav-link" id="source-list-tab" data-bs-toggle="tab" data-bs-target="#source-list-panel" type="button" role="tab" aria-controls="source-list-panel" aria-selected="false">{{ t('Source List') }}</button>
         </li>
+        {% if failover_enabled %}
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="failover-tab" data-bs-toggle="tab" data-bs-target="#failover-panel" type="button" role="tab" aria-controls="failover-panel" aria-selected="false">{{ t('Failover') }}</button>
+        </li>
+        {% endif %}
     </ul>
 
     <div class="tab-content">
+    {% if failover_enabled %}
+    <section class="tab-pane fade" id="failover-panel" role="tabpanel" aria-labelledby="failover-tab" tabindex="0">
+        <div class="card shadow-sm border-0 mb-4">
+            <div class="card-body">
+                <h2 class="h5">{{ t('Standby status') }}</h2>
+                <dl class="row mb-0" aria-live="polite">
+                    <dt class="col-sm-4">{{ t('Active host') }}</dt><dd class="col-sm-8" id="failover-host">—</dd>
+                    <dt class="col-sm-4">{{ t('MongoDB replication') }}</dt><dd class="col-sm-8" id="failover-replication">—</dd>
+                    <dt class="col-sm-4">{{ t('Last check') }}</dt><dd class="col-sm-8" id="failover-check">—</dd>
+                    <dt class="col-sm-4">{{ t('Isolation result') }}</dt><dd class="col-sm-8" id="failover-isolation">—</dd>
+                </dl>
+            </div>
+        </div>
+        <form id="failover-form" class="card shadow-sm border-0 mb-4" data-url="/api/operations/failover">
+            <div class="card-body">
+                <h2 class="h5">{{ t('Failover policy') }}</h2>
+                <p class="text-muted">{{ t('The standby checks HTTPS and MongoDB every 15 seconds. Automatic failover requires verified isolation of the primary.') }}</p>
+                <fieldset id="failover-fields" class="row g-3 align-items-end" disabled>
+                    <div class="col-md-5">
+                        <label class="form-label" for="failover-mode">{{ t('Response to an outage') }}</label>
+                        <select class="form-select" id="failover-mode">
+                            <option value="alert_only">{{ t('Alert only') }}</option>
+                            <option value="automatic">{{ t('Automatic after verified isolation') }}</option>
+                        </select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label" for="failover-threshold">{{ t('Consecutive failed checks') }}</label>
+                        <input class="form-control" id="failover-threshold" type="number" min="2" max="10" step="1" required>
+                    </div>
+                    <div class="col-md-3">
+                        <button type="submit" class="btn btn-primary">{{ t('Save policy') }}</button>
+                    </div>
+                </fieldset>
+                <p class="small mt-3 mb-0" id="failover-message" role="status"></p>
+            </div>
+        </form>
+        <h2 class="h5">{{ t('Recent alerts') }}</h2>
+        <p class="text-muted" id="failover-alert-empty">{{ t('No alerts to show.') }}</p>
+        <ul class="list-group" id="failover-alerts"></ul>
+    </section>
+    {% endif %}
     <section class="tab-pane fade show active" id="health-panel" role="tabpanel" aria-labelledby="health-tab">
         <div id="scheduler-banner" class="alert alert-secondary mb-4">
             {{ t('Loading scheduler status...') }}
@@ -242,5 +288,5 @@
     'resetNewsletterRecordsUrl': url_for('operations.reset_newsletter_records'),
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/operations/index.js', v='20261113-1') }}"></script>
+<script src="{{ url_for('static', filename='js/operations/index.js') }}{% if failover_enabled %}?v=failover-1{% endif %}"></script>
 {% endblock %}
