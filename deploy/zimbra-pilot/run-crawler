@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "$0")"
+source ./transport
+exec 9>"$PILOT_WRITE_LOCK"
+flock -x 9
+
+if ! pilot_start_allowed || ! pilot_mongo_ready; then
+    echo 'Cyberclawer requires the active, writable pilot.' >&2
+    exit 75
+fi
+
+if (( $# == 0 )); then
+    set -- catch-up --days 2 --limit 50
+fi
+pilot_store_crawler
+pilot_compose run --rm --no-deps -T crawler "$@"

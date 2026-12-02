@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+PILOT_HOME=${PILOT_HOME:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
+PILOT_BACKUP_IDENTITY="$PILOT_HOME/backup.agekey"
+PILOT_SSH_PORT=19222
+PILOT_WRITE_LOCK=/run/lock/zimbra-pilot-writes.lock
+PILOT_BACKUP_LOCK=/run/lock/zimbra-pilot-backup.lock
+
+if [[ -f "$PILOT_HOME/transport.env" ]]; then
+    source "$PILOT_HOME/transport.env"
+fi
+
+pilot_compose() {
+    local -a files=(--file "$PILOT_HOME/compose.yml")
+    local selected="${PILOT_MONGO_VOLUME_OVERRIDE:-}"
+    if [[ -f "$PILOT_HOME/compose.override.yml" ]]; then
+        files+=(--file "$PILOT_HOME/compose.override.yml")
+    fi
+    if [[ -z "$selected" && -r "$PILOT_HOME/state/mongo-volume" ]]; then
+        read -r selected < "$PILOT_HOME/state/mongo-volume" || return
+    fi
+    if [[ -n "$selected" && ! "$selected" =~ ^zimbra-pilot_[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        printf '%s\n' 'Invalid pilot MongoDB volume name.' >&2
+        return 65
+    fi
+    local -a options=(--project-directory "$PILOT_HOME" --project-name zimbra-pilot "${files[@]}")
+    if [[ -n "$selected" ]]; then
+        PILOT_MONGO_VOLUME="$selected" docker compose "${options[@]}" "$@"
+    else
+        docker compose "${options[@]}" "$@"
+    fi
+}
+
+pilot_role_is() {
+    [[ -r "$PILOT_HOME/role" ]] && [[ "$(cat "$PILOT_HOME/role")" == "$1" ]]
+}
+
+pilot_start_allowed() {
+    pilot_role_is active && [[ ! -e "$PILOT_HOME/state/primary-fenced" ]] || return
+    [[ "${PILOT_ENFORCE_BOOT_GATE:-1}" != 1 || -f /run/zimbra-pilot-active ]]
+}
+
+pilot_ssh() {
+    ssh -F /dev/null -T -p "$PILOT_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=4 \
+        -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+        -o "UserKnownHostsFile=${PILOT_SSH_KNOWN_HOSTS:?Missing pilot known-hosts file}" \
+        -i "${PILOT_SSH_KEY:?Missing pilot SSH key}" "${PILOT_PEER:?Missing pilot peer}" "$@"
+}
+
+pilot_mongo_ready() {
+    "$PILOT_HOME/pilot-mongo" health | python3 -c 'import json, sys; sys.exit(not json.load(sys.stdin)["writable"])'
+}
+
+pilot_local_web_ready() {
+    local status
+    status=$(curl --silent --show-error --connect-timeout 2 --max-time 4 \
+        --output /dev/null --write-out '%{http_code}' http://127.0.0.1:19100/login)
+    [[ "$status" == 200 ]]
+}
+
+pilot_store_crawler() {
+    mkdir -p -- "$PILOT_HOME/state/crawler"
+}

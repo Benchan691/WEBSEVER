@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+cd -- "$(dirname -- "$0")"
+source ./transport
+
+databases=(web_zimbra_test vulnerabilities_zimbra_test)
+files=(web_zimbra_test.archive.gz vulnerabilities_zimbra_test.archive.gz crawler.tar created-at)
+state="$PILOT_HOME/state"
+backups="$state/backups"
+workspace=
+resume_web=false
+rollback_restore=false
+db_locked=false
+
+resume_pilot_web() {
+    if [[ "$resume_web" == true ]] && pilot_start_allowed; then
+        pilot_compose up -d --no-deps --no-build --pull never web >&2 || return 1
+    fi
+    resume_web=false
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ "$db_locked" == true ]] && ! ./pilot-mongo unlock >&2; then
+        printf '%s\n' 'Could not release the pilot database backup lock.' >&2
+        status=1
+    fi
+    if ! resume_pilot_web; then
+        printf '%s\n' 'Could not resume the pilot webserver after the backup.' >&2
+        status=1
+    fi
+    if [[ "$rollback_restore" == true ]]; then
+        if ! ./pilot-mongo drop-test-data >&2; then
+            printf '%s\n' 'Could not roll back the failed restore. Inspect the isolated test databases before retrying.' >&2
+        fi
+    fi
+    if [[ -n "$workspace" ]]; then
+        rm -r -- "$workspace" || status=1
+    fi
+    exit "$status"
+}
+
+require_role() {
+    if ! pilot_role_is "$1"; then
+        printf 'This backup action requires the %s role.\n' "$1" >&2
+        exit 75
+    fi
+}
+
+start_workspace() {
+    mkdir -p -- "$state"
+    workspace=$(mktemp -d "$state/backup-work.XXXXXXXX")
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+create_backup() {
+    require_role active
+    : "${PILOT_BACKUP_RECIPIENT:?Missing standby age recipient}"
+    exec 9>"$PILOT_WRITE_LOCK"
+    flock -w 1800 9
+    require_role active
+    if [[ -n "$(docker ps -q --filter label=com.docker.compose.project=zimbra-pilot --filter label=com.docker.compose.service=crawler)" ]]; then
+        printf '%s\n' 'A pilot crawler container is still running. Retry the backup after it exits.' >&2
+        exit 1
+    fi
+    exec 8>"$PILOT_BACKUP_LOCK"
+    flock 8
+
+    start_workspace
+    local web_id
+    web_id=$(pilot_compose ps -q --status running web)
+    if [[ -n "$web_id" ]]; then
+        resume_web=true
+        pilot_compose stop --timeout 30 web >&2
+    fi
+    ./pilot-mongo lock >&2
+    db_locked=true
+    date -u +%Y%m%dT%H%M%SZ > "$workspace/created-at"
+    local database
+    for database in "${databases[@]}"; do
+        ./pilot-mongo dump "$database" > "$workspace/$database.archive.gz"
+    done
+    mkdir -p -- "$state/crawler"
+    tar -C "$state/crawler" -cf "$workspace/crawler.tar" .
+
+    ./pilot-mongo unlock >&2
+    db_locked=false
+    resume_pilot_web
+    flock -u 8
+    flock -u 9
+    (
+        cd -- "$workspace"
+        sha256sum -- "${files[@]}" > SHA256SUMS
+        tar -cf - -- "${files[@]}" SHA256SUMS | age -r "$PILOT_BACKUP_RECIPIENT"
+    )
+}
+
+verify_backup() {
+    mkdir -- "$workspace/verified"
+    age --decrypt -i "$PILOT_BACKUP_IDENTITY" -- "$1" |
+        tar -xf - -C "$workspace/verified" --no-same-owner --no-same-permissions -- "${files[@]}" SHA256SUMS
+    local name
+    for name in "${files[@]}" SHA256SUMS; do
+        [[ -f "$workspace/verified/$name" && ! -L "$workspace/verified/$name" ]]
+    done
+    (
+        cd -- "$workspace/verified"
+        if ! sha256sum -- "${files[@]}" | cmp -s SHA256SUMS -; then
+            printf '%s\n' 'Backup checksum verification failed.' >&2
+            exit 1
+        fi
+        python3 - <<'PYTHON'
+from pathlib import PurePosixPath
+import tarfile
+
+with tarfile.open("crawler.tar", "r:") as archive:
+    for item in archive:
+        relative = PurePosixPath(item.name)
+        if relative.is_absolute() or ".." in relative.parts or not (item.isfile() or item.isdir()):
+            raise SystemExit("Unsafe entry in the pilot crawler archive.")
+PYTHON
+    )
+    backup_stamp=$(cat "$workspace/verified/created-at")
+    [[ "$backup_stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+}
+
+pull_backup() {
+    require_role standby
+    mkdir -p -- "$backups"
+    exec 7>"$backups/.pull.lock"
+    flock -n 7
+    start_workspace
+
+    pilot_ssh backup > "$workspace/upload.age"
+    verify_backup "$workspace/upload.age"
+    publish_backup "$workspace/upload.age"
+}
+
+publish_backup() {
+    local path="$backups/$backup_stamp.tar.age"
+    if [[ -e "$path" ]]; then
+        printf 'A snapshot already exists for %s.\n' "$backup_stamp" >&2
+        exit 1
+    fi
+    mv -- "$1" "$path"
+    local -a snapshots=("$backups"/????????T??????Z.tar.age)
+    while ((${#snapshots[@]} > 7)); do
+        rm -- "${snapshots[0]}"
+        snapshots=("${snapshots[@]:1}")
+    done
+    printf 'Verified backup stored at %s\n' "$path"
+}
+
+verify_only() {
+    [[ $# == 1 && -r "$1" ]] || { printf '%s\n' 'A readable pilot backup is required.' >&2; exit 64; }
+    start_workspace
+    verify_backup "$1"
+    printf 'Verified snapshot %s UTC.\n' "$backup_stamp"
+}
+
+backup_nightly() {
+    if pilot_role_is standby; then
+        pull_backup
+        return
+    fi
+    # The standby owns archive retention even while serving from its recovery copy.
+    require_role active
+    mkdir -p -- "$backups"
+    exec 7>"$backups/.pull.lock"
+    flock -n 7
+    start_workspace
+    "$PILOT_HOME/backup" create > "$workspace/upload.age"
+    verify_backup "$workspace/upload.age"
+    publish_backup "$workspace/upload.age"
+}
+
+restore_backup() {
+    require_role standby
+    local snapshot=${1:-}
+    if [[ -z "$snapshot" ]]; then
+        shopt -s nullglob
+        local -a snapshots=("$backups"/????????T??????Z.tar.age)
+        if (( ${#snapshots[@]} == 0 )); then
+            printf '%s\n' 'No verified snapshots have been saved on this host.' >&2
+            exit 1
+        fi
+        snapshot=${snapshots[-1]}
+    fi
+    [[ -r "$snapshot" ]] || { printf 'Could not read snapshot %s\n' "$snapshot" >&2; exit 1; }
+    snapshot=$(realpath -- "$snapshot")
+    exec 9>"$PILOT_WRITE_LOCK"
+    flock -w 30 9
+    require_role standby
+
+    local running
+    running=$(pilot_compose --profile crawler ps --services --status running web crawler)
+    if [[ -n "$running" ]]; then
+        printf '%s\n' 'Stop the standby webserver and crawler before restoring.' >&2
+        exit 1
+    fi
+    if [[ -L "$state/crawler" ]] || {
+        [[ -d "$state/crawler" ]] && [[ -n "$(find "$state/crawler" -mindepth 1 -print -quit)" ]]
+    }; then
+        printf '%s\n' 'Restore requires an empty standby crawler directory.' >&2
+        exit 1
+    fi
+
+    start_workspace
+    verify_backup "$snapshot"
+    mkdir -- "$workspace/new-crawler"
+    tar -xf "$workspace/verified/crawler.tar" -C "$workspace/new-crawler" \
+        --no-same-owner --no-same-permissions
+    if ! pilot_mongo_ready; then
+        ./pilot-mongo init
+    fi
+    if ! ./pilot-mongo empty >&2; then
+        printf '%s\n' 'Restore requires fresh standby test databases.' >&2
+        exit 1
+    fi
+    rollback_restore=true
+    local database
+    for database in "${databases[@]}"; do
+        ./pilot-mongo restore "$database" < "$workspace/verified/$database.archive.gz"
+    done
+    if [[ -d "$state/crawler" ]]; then
+        rmdir -- "$state/crawler"
+    fi
+    mv -T -- "$workspace/new-crawler" "$state/crawler"
+    rollback_restore=false
+    printf 'Restored pilot snapshot %s UTC.\n' "$backup_stamp"
+}
+
+case "${1:-}" in
+    create) create_backup ;;
+    pull) pull_backup ;;
+    nightly) backup_nightly ;;
+    verify) shift; verify_only "$@" ;;
+    restore) shift; restore_backup "$@" ;;
+    *)
+        printf '%s\n' 'Usage: backup {create|pull|nightly|verify snapshot|restore [snapshot]}' >&2
+        exit 64
+        ;;
+esac

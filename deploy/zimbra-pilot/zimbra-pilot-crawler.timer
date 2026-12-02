@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Zimbra pilot Cyberclawer hourly
+
+[Timer]
+OnCalendar=*-*-* *:10:00 Asia/Hong_Kong
+Persistent=true
+
+[Install]
+WantedBy=timers.target

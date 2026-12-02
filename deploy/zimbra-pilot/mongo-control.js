@@ -1,0 +1,163 @@
+const env = process.env;
+const host = env.PILOT_MONGO_MEMBER + ":27117";
+const peerName = env.PILOT_MONGO_PEER + ":27117";
+const dbNames = ["web_zimbra_test", "vulnerabilities_zimbra_test"];
+const username = encodeURIComponent(env.MONGO_INITDB_ROOT_USERNAME);
+const password = encodeURIComponent(env.MONGO_INITDB_ROOT_PASSWORD);
+const mongo = new Mongo(
+    "mongodb://" + username + ":" + password + "@" + host +
+    "/?authSource=admin&directConnection=true&tls=true&tlsCAFile=/run/pilot-mongo/ca.pem" +
+    "&serverSelectionTimeoutMS=3000&connectTimeoutMS=2500&socketTimeoutMS=8000" +
+    "&readPreference=secondaryPreferred&readConcernLevel=local"
+);
+const admin = mongo.getDB("admin");
+
+function command(body) {
+    const result = admin.runCommand(body);
+    if (result.ok !== 1 || result.writeConcernError) {
+        throw Error(result.errmsg ?? result.writeConcernError?.errmsg ?? "MongoDB command failed");
+    }
+    return result;
+}
+
+function status() {
+    const result = command({replSetGetStatus:1});
+    const configuration = command({replSetGetConfig:1}).config;
+    const voting = configuration.members.filter(member => member.votes === 1);
+    const peer = result.members.find(member => member.name === peerName);
+    const local = result.members.find(member => member.self);
+    if (!local || configuration._id !== "testnews") throw Error("Unknown pilot MongoDB configuration.");
+    const lagSeconds = peer ? Math.max(0, (local.optimeDate - peer.optimeDate) / 1000) : null;
+    const pair = configuration.members.length === 2 && voting.length === 2 && !!peer;
+    const allReady = pair && peer.health === 1 && [1,2].includes(peer.state);
+    const applied = result.optimes.appliedOpTime;
+    const durable = result.optimes.durableOpTime;
+    const hasData = result.myState === 2 && pair && !!applied?.ts && !!durable?.ts;
+    return {
+        state: result.myState,
+        single: configuration.members.length === 1 && voting.length === 1,
+        pair,
+        allReady,
+        peerPrimary: allReady && peer.state === 1,
+        recoverable: hasData,
+        lag_seconds: allReady ? lagSeconds : null,
+        applied: applied ? EJSON.stringify(applied) : null,
+        durable: durable ? EJSON.stringify(durable) : null
+    };
+}
+
+function changePeer() {
+    const cfg = command({replSetGetConfig:1}).config;
+    const peer = cfg.members.find(member => member.host === peerName);
+    if (cfg.members.length > 2 || (!peer && cfg.members.length !== 1)) {
+        throw Error("Unexpected pilot MongoDB member layout.");
+    }
+    if (!peer) {
+        const nextID = Math.max(...cfg.members.map(member => Number(member._id))) + 1;
+        cfg.members.push({_id:nextID, host:peerName, priority:0, votes:0});
+    } else {
+        const secondary = command({replSetGetStatus:1}).members.find(member => member.name === peerName);
+        if (!secondary || secondary.health !== 1 || secondary.state !== 2) {
+            quit(75);
+        }
+        if (peer.votes === 1) return;
+        peer.votes = 1;
+    }
+    cfg.version++;
+    command({replSetReconfig:cfg});
+}
+
+switch (env.PILOT_MONGO_ACTION) {
+    case "ping":
+        command({ping:1});
+        break;
+    case "init":
+        try {
+            const cfg = command({replSetGetConfig:1}).config;
+            if (cfg._id !== "testnews" || cfg.members.length !== 1 || cfg.members[0].host !== host) {
+                throw Error("Refusing to initialize an existing MongoDB replica layout.");
+            }
+        } catch (error) {
+            if (error.code !== 94 && !/no replset config has been received|not yet initialized/i.test(String(error))) throw error;
+            command({replSetInitiate:{_id:"testnews", members:[{_id:0, host, votes:1, priority:1}]}});
+        }
+        break;
+    case "user":
+        if (!admin.getUser(env.PILOT_MONGO_APP_USERNAME)) {
+            admin.createUser({
+                user: env.PILOT_MONGO_APP_USERNAME,
+                pwd: env.PILOT_MONGO_APP_PASSWORD,
+                roles: dbNames.map(db => ({role:"readWrite", db}))
+            }, {w:"majority", j:true, wtimeout:5000});
+        }
+        break;
+    case "status":
+        print(JSON.stringify(status()));
+        break;
+    case "peer":
+        changePeer();
+        break;
+    case "durability":
+        command({
+            setDefaultRWConcern:1,
+            defaultWriteConcern:{w:"majority", j:true, wtimeout:5000},
+            writeConcern:{w:"majority", j:true, wtimeout:5000}
+        });
+        break;
+    case "elect-peer": {
+        const cfg = command({replSetGetConfig:1}).config;
+        if (!status().allReady) throw Error("Both voting replicas must be ready before changing primary.");
+        const result = mongo.getDB(dbNames[0]).runCommand({
+            update:"__pilot_ha",
+            updates:[{q:{_id:"handover"}, u:{$set:{recorded_at:new Date()}}, upsert:true}],
+            writeConcern:{w:"majority", j:true, wtimeout:5000}
+        });
+        if (result.ok !== 1 || result.writeConcernError || result.writeErrors?.length) {
+            throw Error("Cannot confirm the handover marker on both replicas.");
+        }
+        // The current primary relinquishes primary eligibility with an ordinary reconfig.
+        for (const member of cfg.members) member.priority = member.host === peerName ? 1 : 0;
+        cfg.version++;
+        command({replSetReconfig:cfg});
+        break;
+    }
+    case "sealed-point": {
+        const result = command({replSetGetStatus:1});
+        const head = mongo.getDB("local").getCollection("oplog.rs").find().sort({$natural:-1}).limit(1).toArray()[0];
+        if (result.myState !== 2 || !head?.ts ||
+                EJSON.stringify(result.optimes.appliedOpTime.ts) !== EJSON.stringify(head.ts) ||
+                EJSON.stringify(result.optimes.durableOpTime.ts) !== EJSON.stringify(head.ts)) {
+            throw Error("The standby still has unapplied or undurable replication operations.");
+        }
+        break;
+    }
+    case "lock":
+        command({fsync:1, lock:true});
+        break;
+    case "unlock":
+        command({fsyncUnlock:1});
+        break;
+    case "empty":
+        if (dbNames.some(name => mongo.getDB(name).getCollectionNames().length > 0)) quit(1);
+        break;
+    case "manifest": {
+        const result = {};
+        for (const name of dbNames) {
+            const database = mongo.getDB(name);
+            result[name] = {};
+            for (const info of database.getCollectionInfos({type:"collection"}).sort((a,b) => a.name.localeCompare(b.name))) {
+                // fsync lock or stopped writers keeps the source document counts stable.
+                result[name][info.name] = database.getCollection(info.name).countDocuments({});
+            }
+        }
+        print(JSON.stringify(result));
+        break;
+    }
+    case "drop-test-data":
+        for (const name of dbNames) {
+            if (!mongo.getDB(name).dropDatabase({w:"majority", j:true, wtimeout:5000}).ok) quit(1);
+        }
+        break;
+    default:
+        throw Error("Unknown pilot MongoDB action");
+}

@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+cd -- "$(dirname -- "$0")"
+source ./transport
+state="$PILOT_HOME/state"
+databases=(web_zimbra_test vulnerabilities_zimbra_test)
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+prepare_files() {
+    python3 - "$PILOT_HOME" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import quote
+
+root = Path(sys.argv[1])
+
+def read_env(filename):
+    config = {}
+    for line in (root / filename).read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise SystemExit(f"Malformed line in {filename}")
+        config[key.strip()] = value.strip()
+    return config
+
+names = read_env(".env")
+credentials = read_env("mongo-admin.env")
+host = names.get("PILOT_MONGO_MEMBER", "")
+peer = names.get("PILOT_MONGO_PEER", "")
+if not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+", host) or not re.fullmatch(
+    r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+", peer
+) or host == peer:
+    raise SystemExit("Both pilot MongoDB members require distinct DNS aliases.")
+admin = credentials["MONGO_INITDB_ROOT_USERNAME"]
+user = credentials["PILOT_MONGO_APP_USERNAME"]
+password = credentials["PILOT_MONGO_APP_PASSWORD"]
+admin_password = credentials["MONGO_INITDB_ROOT_PASSWORD"]
+for value in (admin, user, password, admin_password):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        raise SystemExit("Pilot MongoDB credentials must be nonempty and URL-safe.")
+if admin == user or admin_password == password:
+    raise SystemExit("Pilot MongoDB requires separate administrator and application credentials.")
+def write(relative, content):
+    target = root / relative
+    temp = target.with_name(f".{target.name}.{os.getpid()}")
+    with temp.open("x") as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(content)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temp, target)
+
+prefix = f"mongodb://{quote(admin)}:{quote(admin_password)}@{host}:27117/"
+write("private/mongo-tools.yml", json.dumps({
+    "uri": prefix + "?authSource=admin&directConnection=true&tls=true"
+    "&tlsCAFile=/run/pilot-mongo/ca.pem&serverSelectionTimeoutMS=4000"
+}) + "\n")
+prefix = f"mongodb://{quote(user)}:{quote(password)}@{host}:27117/"
+write("mongo-app.env", "MONGO_URI=" + prefix +
+      "?authSource=admin&directConnection=true&tls=true&tlsCAFile=/run/pilot/mongo-ca.pem"
+      "&w=majority&journal=true&wtimeoutMS=5000&serverSelectionTimeoutMS=4000\n")
+PY
+}
+
+mongo_js() {
+    pilot_compose exec -T -e "PILOT_MONGO_ACTION=$1" mongo \
+        mongosh --norc --quiet --nodb --file /run/pilot-mongo/control.js </dev/null
+}
+
+mongo_tool() {
+    local tool="$1"
+    shift
+    pilot_compose exec -T mongo "$tool" --config /run/pilot-mongo/tools.yml "$@"
+}
+
+wait_for() {
+    local duration="$1"
+    shift
+    local until=$((SECONDS + duration))
+    until "$@" >/dev/null 2>&1; do
+        if (( SECONDS >= until )); then
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+local_status() {
+    # Short probes keep the 15 second controller cadence even when mongod is down.
+    timeout 8s bash -c 'source ./transport; pilot_compose exec -T -e PILOT_MONGO_ACTION=status mongo mongosh --norc --quiet --nodb --file /run/pilot-mongo/control.js'
+}
+
+status_matches() {
+    local flag="$1"
+    local_status | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(not bool(s.get(sys.argv[1])))' "$flag"
+}
+
+health() {
+    local json single=false maintenance=false
+    json="$(local_status 2>/dev/null)" || json='{}'
+    if [[ -s "$state/local-recovery" && -s "$state/mongo-volume" ]] && \
+        cmp -s "$state/local-recovery" "$state/mongo-volume"; then
+        single=true
+    fi
+    if ! flock -s -n "$PILOT_BACKUP_LOCK" true; then
+        maintenance=true
+    fi
+    python3 - "$json" "$single" "$maintenance" <<'PY'
+import json, sys
+try:
+    status = json.loads(sys.argv[1])
+except ValueError:
+    status = {}
+single = sys.argv[2] == "true" and status.get("single", False)
+ready = status.get("allReady", False)
+secondary = status.get("state") == 2
+print(json.dumps({
+    "writable": status.get("state") == 1 and (single or ready),
+    "recoverable": bool(status.get("recoverable") or single),
+    "db_reachable": bool(status),
+    "replication": (
+        "single-copy" if single else "standby-current" if ready and secondary
+        else "two-copies" if ready else "standby-isolated" if secondary
+        else "waiting-for-peer" if status else "unavailable"
+    ),
+    "lag_seconds": status.get("lag_seconds"),
+    "maintenance": sys.argv[3] == "true",
+}))
+PY
+}
+
+assert_no_writers() {
+    local running
+    running="$(docker ps --format '{{.Names}}' \
+        --filter label=com.docker.compose.project=zimbra-pilot \
+        --filter label=com.docker.compose.service=web)"
+    [[ -z "$running" ]] || fail "The pilot web container is still running."
+    running="$(docker ps --format '{{.Names}}' \
+        --filter label=com.docker.compose.project=zimbra-pilot \
+        --filter label=com.docker.compose.service=crawler)"
+    [[ -z "$running" ]] || fail "A pilot crawler container is still running."
+}
+
+store_volume() {
+    python3 - "$state" "$1" "$2" <<'PY'
+import os, sys
+from pathlib import Path
+
+home = Path(sys.argv[1])
+for filename in ("mongo-volume", "local-recovery") if sys.argv[3] == "recovery" else ("mongo-volume",):
+    target = home / filename
+    temp = home / f".{filename}.{os.getpid()}"
+    with temp.open("x") as file:
+        file.write(sys.argv[2] + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temp, target)
+fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
+start_db() {
+    prepare_files
+    pilot_compose up -d --no-deps --no-build --pull never mongo >&2
+    wait_for 35 mongo_js ping || fail "Pilot MongoDB did not accept an authenticated connection."
+}
+
+start_single_db() {
+    start_db
+    mongo_js init >&2
+    wait_for 25 status_matches single || fail "Pilot MongoDB did not initialize its local replica set."
+    wait_for 25 mongo_js user || fail "Pilot MongoDB did not initialize the application account."
+    mongo_js durability >&2
+}
+
+frozen_archive() (
+    local staging="$1"
+    local database
+    local locked=false
+    unlock() {
+        if [[ "$locked" == true ]]; then
+            mongo_js unlock >&2 || printf '%s\n' 'Unlock the standby MongoDB manually before retrying.' >&2
+        fi
+    }
+    trap unlock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mongo_js lock >&2 || exit
+    locked=true
+    status_matches recoverable || fail "The local replica is not a consistent secondary."
+    mongo_js sealed-point >&2 || exit
+    mongo_js status > "$staging/source.json" || exit
+    mongo_js manifest > "$staging/manifest.json" || exit
+    for database in "${databases[@]}"; do
+        mongo_tool mongodump --db "$database" --archive --gzip --readPreference=secondary \
+            </dev/null > "$staging/$database.archive.gz" || exit
+    done
+    mongo_js unlock >&2 || exit
+    locked=false
+    (
+        cd -- "$staging"
+        sha256sum ./*.archive.gz manifest.json source.json > SHA256SUMS
+    )
+)
+
+restore_archive() {
+    local staged="$1"
+    local database
+    mongo_js empty
+    for database in "${databases[@]}"; do
+        mongo_tool mongorestore --archive --gzip --stopOnError --nsInclude "$database.*" \
+            --writeConcern='{"w":"majority","j":true,"wtimeout":5000}' < "$staged/$database.archive.gz"
+    done
+}
+
+recover() {
+    [[ "${PILOT_ISOLATION_VERIFIED:-}" == 1 ]] && pilot_role_is standby ||
+        fail "Recovery requires the standby role and verified primary isolation."
+    assert_no_writers
+    exec 9>"$PILOT_WRITE_LOCK"
+    flock -w 5 9
+    if [[ "$(health)" == *'"replication": "single-copy"'* ]]; then
+        return
+    fi
+    mkdir -p -- "$state"
+    local archive="$state/local-recovery-archive"
+    local pending="$state/mongo-recovery-pending"
+    local volume
+    if [[ ! -d "$archive" ]]; then
+        status_matches recoverable || fail "Standby MongoDB is not a consistent secondary."
+        local staged
+        staged="$(mktemp -d "$state/recovery-copy.XXXXXXXX")"
+        if ! frozen_archive "$staged"; then
+            rm -r -- "$staged"
+            fail "Could not seal the local MongoDB copy."
+        fi
+        mv -T -- "$staged" "$archive"
+    fi
+    (cd -- "$archive" && sha256sum -c SHA256SUMS) >&2
+    if [[ -s "$pending" ]]; then
+        read -r volume < "$pending"
+        if [[ -r "$state/mongo-volume" ]] && [[ "$(cat "$state/mongo-volume")" == "$volume" ]]; then
+            store_volume "$volume" recovery
+            return
+        fi
+    fi
+
+    volume="zimbra-pilot_recovery-$(date -u +%Y%m%dT%H%M%S)-$RANDOM"
+    printf '%s\n' "$volume" > "$pending"
+    pilot_compose stop --timeout 15 mongo >&2
+    export PILOT_MONGO_VOLUME_OVERRIDE="$volume"
+    start_single_db
+    restore_archive "$archive"
+    mongo_js manifest > "$archive/restored.json"
+    cmp -s "$archive/manifest.json" "$archive/restored.json" ||
+        fail "The restored pilot databases differ from the sealed backup."
+    store_volume "$volume" recovery
+    rm -r -- "$archive"
+    rm -- "$pending"
+}
+
+start_app() {
+    pilot_start_allowed && pilot_mongo_ready ||
+        fail "Pilot startup requires active authorization and a writable MongoDB."
+    pilot_compose up -d --no-deps --no-build --pull never smtp >&2
+    pilot_compose up -d --no-deps --no-build --pull never web ingress >&2
+}
+
+stop_app() {
+    systemctl stop zimbra-pilot-crawler.timer zimbra-pilot-crawler.service
+    local -a crawler
+    mapfile -t crawler < <(docker ps -q --filter label=com.docker.compose.project=zimbra-pilot \
+        --filter label=com.docker.compose.service=crawler)
+    if (("${#crawler[@]}")); then
+        docker stop --time 8 "${crawler[@]}" >&2
+    fi
+    exec 9>"$PILOT_WRITE_LOCK"
+    flock -w 15 9 || fail "An operation still holds the pilot write lock."
+    pilot_compose stop --timeout 10 web ingress >&2
+    assert_no_writers
+}
+
+case "${1:-}" in
+    health) health ;;
+    ready) pilot_start_allowed && pilot_local_web_ready && pilot_mongo_ready ;;
+    start) start_app ;;
+    stop) stop_app ;;
+    crawler-start)
+        pilot_start_allowed && pilot_mongo_ready ||
+            fail "The crawler requires active authorization and a writable MongoDB."
+        systemctl start zimbra-pilot-crawler.timer
+        ;;
+    replica) start_db ;;
+    init)
+        assert_no_writers
+        start_single_db
+        ;;
+    peer)
+        mongo_js peer
+        wait_for 90 mongo_js peer || fail "The new secondary is still syncing. Retry pilot-mongo peer."
+        wait_for 20 status_matches allReady || fail "Two voting replicas are not ready."
+        mongo_js durability
+        rm -f -- "$state/local-recovery"
+        ;;
+    rejoin)
+        [[ -e "$state/primary-fenced" ]] || fail "Fence the recovered primary before preparing a fresh replica."
+        assert_no_writers
+        mkdir -p -- "$state"
+        pilot_compose stop --timeout 15 mongo >&2
+        volume="zimbra-pilot_rejoin-$(date -u +%Y%m%dT%H%M%S)-$RANDOM"
+        store_volume "$volume" normal
+        start_db
+        ;;
+    handover-ready)
+        pilot_start_allowed && pilot_mongo_ready && status_matches allReady && printf '%s\n' ready
+        ;;
+    handover-db)
+        assert_no_writers
+        if ! status_matches peerPrimary; then
+            if ! mongo_js elect-peer; then
+                # Election can interrupt the initiating socket after reconfiguration commits.
+                wait_for 35 status_matches peerPrimary ||
+                    fail "The rejoined primary did not take over MongoDB."
+            fi
+            wait_for 35 status_matches peerPrimary ||
+                fail "The rejoined primary did not take over MongoDB."
+        fi
+        printf '%s\n' ready
+        ;;
+    recover) recover ;;
+    dump)
+        [[ $# == 2 && ( "$2" == web_zimbra_test || "$2" == vulnerabilities_zimbra_test ) ]] || exit 64
+        mongo_tool mongodump --db "$2" --archive --gzip </dev/null
+        ;;
+    restore)
+        [[ $# == 2 && ( "$2" == web_zimbra_test || "$2" == vulnerabilities_zimbra_test ) ]] || exit 64
+        mongo_tool mongorestore --archive --gzip --stopOnError --nsInclude "$2.*" \
+            --writeConcern='{"w":"majority","j":true,"wtimeout":5000}'
+        ;;
+    empty|drop-test-data|lock|unlock) mongo_js "$1" ;;
+    *)
+        printf '%s\n' "Usage: pilot-mongo {health|ready|start|stop|crawler-start|replica|init|peer|rejoin|handover-ready|handover-db|recover}" >&2
+        exit 64
+        ;;
+esac

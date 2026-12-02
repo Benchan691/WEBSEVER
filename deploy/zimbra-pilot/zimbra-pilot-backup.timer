@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly Zimbra pilot backup
+
+[Timer]
+OnCalendar=*-*-* 18:15:00 UTC
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

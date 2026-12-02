@@ -11,7 +11,14 @@
 /config/
 /state/
 /secrets/
+/private/
+/ha.json
+/__pycache__/
 /testers.conf
 /transport-authorized-key
 /transport-known-hosts
+/transport-ssh
+/transport-hosts.allow
+/transport-hosts.deny
+/transport-sshd.conf
 /compose.override.yml

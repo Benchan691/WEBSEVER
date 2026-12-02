@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy the encrypted Zimbra pilot backup to standby
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/zimbra-pilot
+ExecStart=/opt/zimbra-pilot/backup nightly
+TimeoutStartSec=45min
+UMask=0077

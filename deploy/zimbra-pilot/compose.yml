@@ -1,0 +1,126 @@
+name: zimbra-pilot
+
+services:
+  mongo:
+    image: ${PILOT_MONGO_IMAGE:?Set the pilot MongoDB image}
+    restart: unless-stopped
+    env_file: mongo-admin.env
+    environment:
+      PILOT_MONGO_MEMBER: ${PILOT_MONGO_MEMBER:?Set the local MongoDB DNS name}
+      PILOT_MONGO_PEER: ${PILOT_MONGO_PEER:?Set the peer MongoDB DNS name}
+    command:
+      - mongod
+      - --bind_ip_all
+      - --port
+      - "27117"
+      - --replSet
+      - testnews
+      - --keyFile
+      - /run/pilot-mongo/keyfile
+      - --tlsMode
+      - requireTLS
+      - --tlsCAFile
+      - /run/pilot-mongo/ca.pem
+      - --tlsCertificateKeyFile
+      - /run/pilot-mongo/server.pem
+      - --tlsAllowConnectionsWithoutCertificates
+      - --wiredTigerCacheSizeGB
+      - "1"
+    ports:
+      - "${PILOT_MONGO_LISTEN:?Set the local private IP}:27117:27117"
+    extra_hosts:
+      - "${PILOT_MONGO_PEER}=${PILOT_MONGO_PEER_ADDRESS:?Set the peer private IP}"
+    networks:
+      default:
+        aliases: ["${PILOT_MONGO_MEMBER}"]
+    volumes:
+      - mongo-data:/data/db
+      - ./private/mongo-keyfile:/run/pilot-mongo/keyfile:ro
+      - ./private/mongo-ca.pem:/run/pilot-mongo/ca.pem:ro
+      - ./private/mongo-server.pem:/run/pilot-mongo/server.pem:ro
+      - ./private/mongo-tools.yml:/run/pilot-mongo/tools.yml:ro
+      - ./mongo-control.js:/run/pilot-mongo/control.js:ro
+    healthcheck:
+      test: [CMD-SHELL, 'mongosh --quiet --tls --tlsCAFile /run/pilot-mongo/ca.pem --host "$${PILOT_MONGO_MEMBER}" --port 27117 --eval "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  smtp:
+    image: ${PILOT_SMTP_IMAGE:?Set the pilot SMTP image}
+    restart: unless-stopped
+
+  web:
+    image: ${PILOT_WEB_IMAGE:?Set the pilot web image}
+    restart: "no"
+    env_file:
+      - web.env
+      - mongo-app.env
+    environment:
+      APP_CONFIG: /app/config/config.json
+      WEBSERVER_ROOT: /app
+      PORT: "9100"
+      WEB_DATABASE: web_zimbra_test
+      VULNERABILITIES_DATABASE: vulnerabilities_zimbra_test
+      VULNERABILITIES_COLLECTION: news
+      RUST_SCHEDULER_ENABLED: "false"
+      SMTP_HOST: smtp
+      SMTP_PORT: "1025"
+      SMTP_FROM: testnews@example.invalid
+      SMTP_USE_TLS: "false"
+      SMTP_USE_SSL: "false"
+      ZIMBRA_FOLDER_NAME: news-test
+      ZIMBRA_VERIFY_TLS: "true"
+    volumes:
+      - ./private/mongo-ca.pem:/run/pilot/mongo-ca.pem:ro
+      - ./private/portal:/run/pilot/operations:ro
+    ports:
+      - "127.0.0.1:19100:9100"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      smtp:
+        condition: service_started
+
+  crawler:
+    profiles: [crawler]
+    image: ${PILOT_CRAWLER_IMAGE:?Set the pilot Cyberclawer image}
+    env_file: mongo-app.env
+    environment:
+      MONGO_DB: vulnerabilities_zimbra_test
+      MONGO_COLLECTION: news
+    volumes:
+      - ./private/mongo-ca.pem:/run/pilot/mongo-ca.pem:ro
+      - ./state/crawler:/app/data
+      - ./scrapers.toml:/app/scrapers.toml:ro
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  tailscale:
+    profiles: [https]
+    image: ${PILOT_TAILSCALE_IMAGE:?Set the pilot Tailscale image}
+    restart: unless-stopped
+    network_mode: host
+    env_file: connector.env
+    environment:
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+    volumes:
+      - connector-state:/var/lib/tailscale
+
+  ingress:
+    profiles: [https]
+    image: ${PILOT_INGRESS_IMAGE:?Set the pilot ingress image}
+    restart: "no"
+    volumes:
+      - ./ingress.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./testers.conf:/etc/nginx/pilot-testers.conf:ro
+    ports:
+      - "127.0.0.1:19101:8080"
+
+volumes:
+  mongo-data:
+    name: ${PILOT_MONGO_VOLUME:-zimbra-pilot_replica-data}
+  connector-state:

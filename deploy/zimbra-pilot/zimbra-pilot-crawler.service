@@ -1,0 +1,9 @@
+[Unit]
+Description=Collect public advisories for the Zimbra pilot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/zimbra-pilot/run-crawler
+TimeoutStartSec=45min
