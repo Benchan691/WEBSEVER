@@ -1,0 +1,7 @@
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+COPY README.md pyproject.toml ./
+COPY vuln_scraper ./vuln_scraper
+RUN pip install --no-cache-dir .
+ENTRYPOINT ["vuln-scrape"]
+CMD ["catch-up", "--days", "2", "--limit", "50"]

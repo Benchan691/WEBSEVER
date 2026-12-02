@@ -1,0 +1,17 @@
+.env
+*.env
+*.key
+*.pem
+*.agekey
+*.age
+*.crt
+*.token
+*.secret
+*.credentials
+/config/
+/state/
+/secrets/
+/testers.conf
+/transport-authorized-key
+/transport-known-hosts
+/compose.override.yml

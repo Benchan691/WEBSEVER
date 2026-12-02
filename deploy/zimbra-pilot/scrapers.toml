@@ -1,0 +1,5 @@
+[scrapers.catch_up]
+providers = ["zimbra", "cve", "nvd"]
+
+[scrapers.email]
+enabled = false
