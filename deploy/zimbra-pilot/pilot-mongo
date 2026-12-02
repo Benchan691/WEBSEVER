@@ -298,6 +298,27 @@ start_app() {
         fail "Pilot startup requires active authorization and a writable MongoDB."
     pilot_compose up -d --no-deps --no-build --pull never smtp >&2
     pilot_compose up -d --no-deps --no-build --pull never web ingress >&2
+    if ! pilot_start_allowed; then
+        lease_stop
+        fail "Pilot authorization expired during startup."
+    fi
+}
+
+lease_stop() {
+    local running id service timer_result=0
+    systemctl stop --no-block zimbra-pilot-crawler.timer zimbra-pilot-crawler.service || timer_result=$?
+    local -a writers=()
+    running="$(docker ps --filter label=com.docker.compose.project=zimbra-pilot \
+        --format '{{.ID}} {{.Label "com.docker.compose.service"}}')"
+    while read -r id service; do
+        case "$service" in
+            web|ingress|crawler) writers+=("$id") ;;
+        esac
+    done <<< "$running"
+    if (("${#writers[@]}")); then
+        docker kill "${writers[@]}" >&2
+    fi
+    return "$timer_result"
 }
 
 stop_app() {
@@ -319,6 +340,7 @@ case "${1:-}" in
     ready) pilot_start_allowed && pilot_local_web_ready && pilot_mongo_ready ;;
     start) start_app ;;
     stop) stop_app ;;
+    lease-stop) lease_stop ;;
     crawler-start)
         pilot_start_allowed && pilot_mongo_ready ||
             fail "The crawler requires active authorization and a writable MongoDB."
@@ -345,6 +367,14 @@ case "${1:-}" in
         volume="zimbra-pilot_rejoin-$(date -u +%Y%m%dT%H%M%S)-$RANDOM"
         store_volume "$volume" normal
         start_db
+        ;;
+    rejoin-ready)
+        [[ -e "$state/primary-fenced" ]] && pilot_role_is standby ||
+            fail "The primary must stay fenced during replica preparation."
+        assert_no_writers
+        [[ "$(mongo_js restore-layout)" == uninitialized ]] ||
+            fail "The returning host must use a fresh replica volume."
+        printf '%s\n' fenced-rejoin-ready
         ;;
     handover-ready)
         pilot_start_allowed && pilot_mongo_ready && status_matches allReady && printf '%s\n' ready

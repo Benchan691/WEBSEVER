@@ -1,0 +1,17 @@
+[Unit]
+Description=Testnews primary lease guard
+Wants=network-online.target
+After=network-online.target tailscaled.service docker.service snap.docker.dockerd.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zimbra-pilot
+ExecStart=/usr/bin/python3 /opt/zimbra-pilot/pilot_lease.py daemon
+ExecStopPost=/usr/bin/python3 /opt/zimbra-pilot/pilot_lease.py stop
+Restart=always
+RestartSec=1
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

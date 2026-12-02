@@ -36,7 +36,15 @@ wait_ready() {
 
 grant_boot() {
     pilot_role_is active && [[ ! -e "$fence" ]] || return 75
-    install -m 0600 /dev/null "$boot_grant"
+    local attempt
+    for attempt in {1..10}; do
+        if pilot_primary_lease_valid; then
+            install -m 0600 /dev/null "$boot_grant"
+            return
+        fi
+        sleep 1
+    done
+    return 75
 }
 
 ingress_ready() {
@@ -99,6 +107,10 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
         # the fence and confirms that no pilot writer remains.
         ./pilot-mongo stop >&2
         printf '%s\n' fenced
+        ;;
+    ha-rejoin-ready)
+        lock_control
+        ./pilot-mongo rejoin-ready
         ;;
     ha-start)
         lock_control

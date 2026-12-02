@@ -13,6 +13,7 @@
 /secrets/
 /private/
 /ha.json
+/primary-lease.json
 /__pycache__/
 /testers.conf
 /transport-authorized-key

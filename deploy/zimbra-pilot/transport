@@ -37,7 +37,13 @@ pilot_role_is() {
 
 pilot_start_allowed() {
     pilot_role_is active && [[ ! -e "$PILOT_HOME/state/primary-fenced" ]] || return
-    [[ "${PILOT_ENFORCE_BOOT_GATE:-1}" != 1 || -f /run/zimbra-pilot-active ]]
+    [[ "${PILOT_ENFORCE_BOOT_GATE:-1}" != 1 || -f /run/zimbra-pilot-active ]] || return
+    pilot_primary_lease_valid
+}
+
+pilot_primary_lease_valid() {
+    [[ "${PILOT_REQUIRE_PRIMARY_LEASE:-0}" != 1 ]] ||
+        python3 "$PILOT_HOME/pilot_lease.py" valid
 }
 
 pilot_ssh() {

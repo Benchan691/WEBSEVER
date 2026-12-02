@@ -41,7 +41,13 @@ while true; do
     state=$(docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$runner")
     read -r status result <<< "$state"
     case "$status" in
-        created|running|restarting) sleep 2 ;;
+        created|running|restarting)
+            if ! pilot_start_allowed; then
+                echo 'Cyberclawer lost its pilot authorization.' >&2
+                exit 75
+            fi
+            sleep 1
+            ;;
         exited|dead) break ;;
         *) printf 'Unexpected crawler container state: %s\n' "$status" >&2; exit 1 ;;
     esac
