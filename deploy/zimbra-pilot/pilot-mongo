@@ -180,12 +180,31 @@ start_db() {
     wait_for 35 mongo_js ping || fail "Pilot MongoDB did not accept an authenticated connection."
 }
 
-start_single_db() {
-    start_db
+initialize_single_db() {
     mongo_js init >&2
     wait_for 25 status_matches single || fail "Pilot MongoDB did not initialize its local replica set."
     wait_for 25 mongo_js user || fail "Pilot MongoDB did not initialize the application account."
     mongo_js durability >&2
+}
+
+start_single_db() {
+    start_db
+    initialize_single_db
+}
+
+prepare_restore() {
+    assert_no_writers
+    start_db
+    local layout
+    layout="$(mongo_js restore-layout)"
+    case "$layout" in
+        uninitialized|single) initialize_single_db ;;
+        pair)
+            wait_for 35 status_matches writablePair ||
+                fail "The existing MongoDB pair has no writable primary on this host."
+            ;;
+        *) fail "Could not verify the MongoDB replica layout." ;;
+    esac
 }
 
 frozen_archive() (
@@ -310,6 +329,7 @@ case "${1:-}" in
         assert_no_writers
         start_single_db
         ;;
+    prepare-restore) prepare_restore ;;
     peer)
         mongo_js peer
         wait_for 90 mongo_js peer || fail "The new secondary is still syncing. Retry pilot-mongo peer."
@@ -354,7 +374,7 @@ case "${1:-}" in
         ;;
     empty|drop-test-data|lock|unlock) mongo_js "$1" ;;
     *)
-        printf '%s\n' "Usage: pilot-mongo {health|ready|start|stop|crawler-start|replica|init|peer|rejoin|handover-ready|handover-db|recover}" >&2
+        printf '%s\n' "Usage: pilot-mongo {health|ready|start|stop|crawler-start|replica|init|prepare-restore|peer|rejoin|handover-ready|handover-db|recover}" >&2
         exit 64
         ;;
 esac

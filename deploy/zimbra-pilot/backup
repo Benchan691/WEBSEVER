@@ -216,9 +216,7 @@ restore_backup() {
     mkdir -- "$workspace/new-crawler"
     tar -xf "$workspace/verified/crawler.tar" -C "$workspace/new-crawler" \
         --no-same-owner --no-same-permissions
-    if ! pilot_mongo_ready; then
-        ./pilot-mongo init
-    fi
+    ./pilot-mongo prepare-restore
     if ! ./pilot-mongo empty >&2; then
         printf '%s\n' 'Restore requires fresh standby test databases.' >&2
         exit 1

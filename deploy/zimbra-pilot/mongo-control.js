@@ -38,12 +38,31 @@ function status() {
         single: configuration.members.length === 1 && voting.length === 1,
         pair,
         allReady,
+        writablePair: result.myState === 1 && allReady,
         peerPrimary: allReady && peer.state === 1,
         recoverable: hasData,
         lag_seconds: allReady ? lagSeconds : null,
         applied: applied ? EJSON.stringify(applied) : null,
         durable: durable ? EJSON.stringify(durable) : null
     };
+}
+
+function restoreLayout() {
+    let cfg;
+    try {
+        cfg = command({replSetGetConfig:1}).config;
+    } catch (error) {
+        if (error.code === 94 || /no replset config has been received|not yet initialized/i.test(String(error))) {
+            return "uninitialized";
+        }
+        throw error;
+    }
+    const addresses = cfg.members.map(member => member.host);
+    if (cfg._id !== "testnews" || !addresses.includes(host) ||
+            addresses.length > 2 || (addresses.length === 2 && !addresses.includes(peerName))) {
+        throw Error("Unknown pilot MongoDB replica layout.");
+    }
+    return addresses.length === 1 ? "single" : "pair";
 }
 
 function changePeer() {
@@ -71,16 +90,18 @@ switch (env.PILOT_MONGO_ACTION) {
     case "ping":
         command({ping:1});
         break;
-    case "init":
-        try {
-            const cfg = command({replSetGetConfig:1}).config;
-            if (cfg._id !== "testnews" || cfg.members.length !== 1 || cfg.members[0].host !== host) {
-                throw Error("Refusing to initialize an existing MongoDB replica layout.");
-            }
-        } catch (error) {
-            if (error.code !== 94 && !/no replset config has been received|not yet initialized/i.test(String(error))) throw error;
+    case "init": {
+        const layout = restoreLayout();
+        if (layout === "pair") {
+            throw Error("Refusing to initialize an existing MongoDB replica layout.");
+        }
+        if (layout === "uninitialized") {
             command({replSetInitiate:{_id:"testnews", members:[{_id:0, host, votes:1, priority:1}]}});
         }
+        break;
+    }
+    case "restore-layout":
+        print(restoreLayout());
         break;
     case "user":
         if (!admin.getUser(env.PILOT_MONGO_APP_USERNAME)) {
