@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Single authority for the two-host Testnews pilot, installed on its standby."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import datetime
+import fcntl
+import hmac
+import http.server
+import ipaddress
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class Unavailable(Exception):
+    """An action could not be verified."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+HTTPS = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+SETTINGS = {"revision": 0, "mode": "alert_only", "failure_threshold": 3}
+STATE = {"owner": "primary", "phase": "stable", "replication": "Unchecked",
+         "last_check": None, "isolation": "No isolation requested", "alerts": []}
+BOOT_GRANT = Path("/run/zimbra-pilot-active")
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def atomic_json(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(data, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def set_role(home, role):
+    with tempfile.NamedTemporaryFile(dir=home, mode="w", delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(role + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, home / "role")
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return dict(default)
+
+
+def valid_settings(document):
+    return (isinstance(document, dict) and set(document) == set(SETTINGS)
+            and document["mode"] in ("automatic", "alert_only")
+            and type(document["failure_threshold"]) is int
+            and 2 <= document["failure_threshold"] <= 10
+            and type(document["revision"]) is int and document["revision"] >= 0)
+
+
+def secret(path):
+    result = Path(path).read_text().strip()
+    if not result or any(ord(char) < 32 for char in result):
+        raise Unavailable("A controller credential is missing or malformed.")
+    return result
+
+
+def verified_power_off(runtime, instance_uuid, expected_uuid):
+    return (isinstance(instance_uuid, str) and isinstance(expected_uuid, str)
+            and bool(expected_uuid) and instance_uuid.lower() == expected_uuid.lower()
+            and runtime.get("connectionState") == "connected"
+            and runtime.get("hostConnectionState") == "connected"
+            and runtime.get("powerState") == "poweredOff"
+            and runtime.get("vmFailoverInProgress") is False)
+
+
+class Host:
+    def __init__(self, home, config):
+        self.home = home
+        self.config = config
+        self.token_cache = ("", 0)
+
+    def command(self, args, timeout=12, environment=None):
+        try:
+            result = subprocess.run(args, cwd=self.home, text=True, capture_output=True,
+                                    env={**os.environ, "PILOT_HOME": str(self.home),
+                                         **(environment or {})},
+                                    check=False, timeout=timeout, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Unavailable("Pilot command timed out or could not start.") from None
+        if result.returncode:
+            raise Unavailable("Pilot command did not confirm success.")
+        return result.stdout.strip()
+
+    def shell(self, function, *args, timeout=12):
+        return self.command(["bash", "-c", '. ./transport; "$@"', "pilot-ha", function, *args],
+                            timeout=timeout)
+
+    def peer(self, operation, timeout=12):
+        return self.shell("pilot_ssh", operation, timeout=timeout)
+
+    def storage(self, verb, timeout=12):
+        environment = {"PILOT_ISOLATION_VERIFIED": "1"} if verb == "recover" else None
+        return self.command(["./pilot-mongo", verb], timeout=timeout, environment=environment)
+
+    def ready(self):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            try:
+                self.storage("ready", timeout=5)
+                return
+            except Unavailable:
+                time.sleep(1)
+        raise Unavailable("The pilot did not become ready locally.")
+
+    def standby_role(self, role):
+        if role == "active":
+            BOOT_GRANT.touch(mode=0o600)
+        else:
+            BOOT_GRANT.unlink(missing_ok=True)
+        set_role(self.home, role)
+
+    def peer_health(self):
+        try:
+            result = json.loads(self.peer("ha-health", timeout=10))
+            if result.get("protocol") == 1:
+                return result
+        except (Unavailable, ValueError, AttributeError):
+            pass
+        try:
+            if self.peer("ha-ping", timeout=4) == "pilot-ha-v1":
+                return {"protocol": 1}
+        except Unavailable:
+            pass
+        return None
+
+    def local_health(self):
+        try:
+            result = json.loads(self.storage("health", timeout=6))
+            return result if isinstance(result, dict) else {}
+        except (Unavailable, ValueError):
+            return {}
+
+    def https_ready(self):
+        try:
+            url = urllib.parse.urlsplit(self.config["health_url"])
+            if url.scheme != "https" or url.username or url.password:
+                return False
+            with HTTPS.open(self.config["health_url"], timeout=5) as response:
+                return response.status == 200
+        except (OSError, ValueError):
+            return False
+
+    def vcenter_proof(self):
+        if not self.config.get("vcenter"):
+            return False
+        # Bound pyVmomi in a separate process so a stuck vCenter cannot stop the monitor.
+        try:
+            return self.command(["./pilot-ha", "vcenter-probe"], timeout=12) == "poweredOff"
+        except Unavailable:
+            return False
+
+    def vcenter_probe(self):
+        from pyVim.connect import Disconnect, SmartConnect
+        from pyVmomi import vim
+
+        cfg = self.config["vcenter"]
+        context = ssl.create_default_context(cafile=cfg.get("ca_file"))
+        service = SmartConnect(host=cfg["host"], user=cfg["user"],
+                               pwd=secret(cfg["password_file"]), sslContext=context)
+        try:
+            vm = vim.VirtualMachine(cfg["vm_id"], service._stub)
+            runtime = vm.runtime
+            observed = {"connectionState": runtime.connectionState,
+                        "hostConnectionState": runtime.host.runtime.connectionState if runtime.host else None,
+                        "powerState": runtime.powerState,
+                        "vmFailoverInProgress": bool(runtime.vmFailoverInProgress)}
+            return verified_power_off(observed, vm.config.instanceUuid, cfg["instance_uuid"])
+        finally:
+            Disconnect(service)
+
+    def token(self):
+        if self.config.get("tailscale_token_file"):
+            return secret(self.config["tailscale_token_file"])
+        cached, expiry = self.token_cache
+        if time.monotonic() < expiry:
+            return cached
+        form = {"client_id": self.config["tailscale_client_id"],
+                "client_secret": secret(self.config["tailscale_secret_file"]),
+                "grant_type": "client_credentials"}
+        if self.config.get("tailscale_tags"):
+            form["tags"] = self.config["tailscale_tags"]
+        request = urllib.request.Request("https://api.tailscale.com/api/v2/oauth/token",
+                                         data=urllib.parse.urlencode(form).encode())
+        with HTTPS.open(request, timeout=8) as response:
+            result = json.load(response)
+        value = result["access_token"]
+        self.token_cache = (value, time.monotonic() + max(0, result["expires_in"] - 60))
+        return value
+
+    def approval(self, node, approved=None):
+        cfg = self.config
+        service = cfg["service"]
+        if not service.startswith("svc:") or cfg["primary_device"] == cfg["standby_device"]:
+            raise Unavailable("Tailscale service and pilot connector IDs must be distinct and configured.")
+        identifiers = [urllib.parse.quote(cfg[key], safe="")
+                       for key in ("tailnet", "service", f"{node}_device")]
+        tailnet, name, device = identifiers
+        url = f"https://api.tailscale.com/api/v2/tailnet/{tailnet}/services/{name}/device/{device}/approved"
+        try:
+            headers = {"Authorization": "Bearer " + self.token(), "Content-Type": "application/json"}
+            payload = json.dumps({"approved": approved}).encode() if approved is not None else None
+            with HTTPS.open(urllib.request.Request(url, data=payload, headers=headers), timeout=8) as response:
+                result = json.load(response) if approved is None else None
+        except (OSError, KeyError, ValueError):
+            raise Unavailable("Tailscale Service approval could not be verified.") from None
+        if approved is not None:
+            if self.approval(node) is not approved:
+                raise Unavailable("Tailscale Service approval did not take effect.")
+            return approved
+        if (not isinstance(result, dict) or type(result.get("approved")) is not bool
+                or result.get("autoApproved") is not False):
+            raise Unavailable("Pilot connectors must use manual per-device approval with auto-approval disabled.")
+        return result["approved"]
+
+    def advertise(self):
+        self.shell("pilot_compose", "exec", "-T", "tailscale", "tailscale", "serve",
+                   "--yes", "--service=" + self.config["service"], "--https=443",
+                   "http://127.0.0.1:19101", timeout=18)
+
+
+class Controller:
+    def __init__(self, home, config, host=None):
+        self.home = home
+        self.config = config
+        self.host = host or Host(home, config)
+        self.directory = home / "state"
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        self.state_file = self.directory / "ha-state.json"
+        self.settings_file = self.directory / "ha-settings.json"
+
+    @contextlib.contextmanager
+    def lock(self, name, nonblocking=False):
+        with (self.directory / (name + ".lock")).open("a") as handle:
+            options = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            fcntl.flock(handle, options)
+            yield
+
+    def state(self):
+        return read_json(self.state_file, STATE)
+
+    def save(self, state):
+        atomic_json(self.state_file, state)
+
+    def settings(self):
+        data = read_json(self.settings_file, SETTINGS)
+        if not valid_settings(data):
+            raise Unavailable("The saved failover settings are invalid.")
+        return data
+
+    def status(self):
+        state = self.state()
+        owner = state["owner"]
+        return {"active_host": self.config.get(f"{owner}_label", owner),
+                "replication": state["replication"], "last_check": state["last_check"],
+                "isolation": state["isolation"], "alerts": state["alerts"],
+                "settings": self.settings()}
+
+    def update(self, document):
+        if not valid_settings(document):
+            raise ValueError
+        with self.lock("ha-settings"):
+            current = self.settings()
+            if current["revision"] != document["revision"]:
+                raise FileExistsError
+            if document["mode"] == "automatic" and current["mode"] != "automatic":
+                self.host.approval("primary")
+                self.host.approval("standby")
+            atomic_json(self.settings_file, {**document, "revision": document["revision"] + 1})
+        print(f"{now()} Failover settings changed to {document['mode']}.", flush=True)
+        return self.status()
+
+    def alert(self, state, message):
+        if state.get("last_alert") == message:
+            return
+        timestamp = now()
+        state["last_alert"] = message
+        state["alerts"] = (state["alerts"] + [{"at": timestamp, "message": message}])[-50:]
+        print(f"{timestamp} {message}", flush=True)
+
+    def request(self, action):
+        with self.lock("ha-transition"):
+            state = self.state()
+            if action == "standby" and (state["owner"] != "primary" or state["phase"] != "stable"):
+                raise Unavailable("A primary-to-standby handover cannot be requested in the current state.")
+            if action == "primary" and (state["owner"] != "standby" or state["phase"] != "stable"):
+                raise Unavailable("A standby-to-primary handover cannot be requested in the current state.")
+            if action in ("on", "off"):
+                state["maintenance"] = action == "on"
+            else:
+                state["requested"] = action
+            self.save(state)
+
+    def start_primary(self):
+        with self.lock("ha-transition"):
+            state = self.state()
+            if state["owner"] != "primary" or state["phase"] != "stable" or state.get("requested"):
+                raise Unavailable("The primary cannot start while takeover or handback is in progress.")
+            if self.host.peer("ha-start", timeout=55) != "ready":
+                raise Unavailable("The primary did not confirm startup.")
+
+    def advance(self, state, phase):
+        state["phase"] = phase
+        self.save(state)
+
+    def attempt(self, state, peer, local, mode):
+        if state["phase"] == "stable":
+            planned = state.get("requested") == "standby"
+            if not planned and mode != "automatic":
+                return
+            if local.get("recoverable") is not True:
+                raise Unavailable("Takeover blocked because a consistent local MongoDB copy is unavailable.")
+            if peer is None and not self.host.vcenter_proof():
+                state["isolation"] = "Unverified"
+                raise Unavailable("Primary is unreachable and isolation could not be confirmed.")
+            self.host.approval("primary")
+            self.host.approval("standby")
+            state["isolation"] = "Primary startup suspended while isolation is checked"
+            self.advance(state, "isolating")
+        if state["phase"] == "isolating":
+            if peer is not None:
+                if self.host.peer("ha-fence", timeout=50) != "fenced":
+                    raise Unavailable("The primary did not confirm that the pilot was stopped.")
+                state["isolation"] = "Pilot stopped and fenced on the primary host"
+            elif self.host.vcenter_proof():
+                state["isolation"] = "Primary VM powered off, confirmed by vCenter"
+            else:
+                raise Unavailable("Primary is unreachable and isolation could not be confirmed.")
+            self.advance(state, "recovering")
+        if state["phase"] == "recovering":
+            self.host.storage("recover", timeout=240)
+            self.advance(state, "booting")
+        if state["phase"] == "booting":
+            self.host.standby_role("active")
+            self.host.storage("start", timeout=45)
+            self.host.ready()
+            self.advance(state, "routing")
+        if state["phase"] == "routing":
+            self.host.ready()
+            # Configure the inactive connector before removing the old approval. Its manual
+            # approval remains disabled until the primary connector is confirmed revoked.
+            self.host.advertise()
+            self.host.approval("primary", False)
+            self.host.approval("standby", True)
+            self.host.advertise()
+            self.advance(state, "standby_https")
+        if state["phase"] == "standby_https":
+            if not self.host.https_ready():
+                raise Unavailable("The standby is ready locally, waiting for private HTTPS routing.")
+            state["owner"] = "standby"
+            state["requested"] = None
+            self.advance(state, "standby_crawler")
+        if state["phase"] == "standby_crawler":
+            self.host.storage("crawler-start", timeout=20)
+            self.alert(state, "Standby takeover complete. Confirm replication before switching back.")
+            self.advance(state, "stable")
+
+    def failback(self, state):
+        if state["phase"] == "stable":
+            self.host.approval("standby")
+            self.host.approval("primary")
+            if self.host.storage("handover-ready", timeout=12) != "ready":
+                raise Unavailable("The primary database has not been rebuilt and synchronized.")
+            self.advance(state, "returning")
+        if state["phase"] == "returning":
+            self.host.storage("stop", timeout=35)
+            self.host.standby_role("standby")
+            self.host.storage("handover-db", timeout=50)
+            self.advance(state, "returning_web")
+        if state["phase"] == "returning_web":
+            if self.host.peer("ha-return", timeout=45) != "ready":
+                raise Unavailable("The returning primary did not confirm local readiness.")
+            self.host.peer("ha-advertise")
+            self.host.approval("standby", False)
+            self.host.approval("primary", True)
+            self.host.peer("ha-advertise")
+            self.advance(state, "returning_https")
+        if state["phase"] == "returning_https":
+            if not self.host.https_ready():
+                raise Unavailable("Waiting for private HTTPS routing to the primary.")
+            self.host.peer("ha-crawler-start", timeout=20)
+            state.update(owner="primary", requested=None, https_failures=0, mongo_failures=0,
+                         restart_attempted=False, isolation="No isolation requested")
+            self.alert(state, "Planned handback to the primary complete.")
+            self.advance(state, "stable")
+
+    def primary_tick(self, state, peer, healthy, mode, threshold):
+        if peer and peer.get("maintenance") is True:
+            state["https_failures"] = state["mongo_failures"] = 0
+            return
+        was_down = state.get("https_failures", 0) >= threshold
+        writable = peer is not None and peer.get("writable") is True
+        state["https_failures"] = 0 if healthy else state.get("https_failures", 0) + 1
+        state["mongo_failures"] = 0 if writable else state.get("mongo_failures", 0) + 1
+        if not writable and state["mongo_failures"] == threshold:
+            self.alert(state, "Primary MongoDB write quorum is unavailable.")
+        if (peer and peer.get("db_reachable") is False
+                and state["mongo_failures"] >= threshold and mode == "automatic"):
+            return self.attempt(state, peer, self.host.local_health(), mode)
+        if healthy:
+            if was_down or state.get("restart_attempted"):
+                self.alert(state, "Primary HTTPS recovered.")
+            state["restart_attempted"] = False
+            return
+        if state["https_failures"] == threshold:
+            self.alert(state, "Primary HTTPS failed the configured number of checks.")
+        if state["https_failures"] < threshold or mode != "automatic":
+            return
+        if peer and peer.get("web") is True:
+            self.alert(state, "Primary web is ready locally. Check private HTTPS routing.")
+            return
+        if writable and not state.get("restart_attempted"):
+            state["restart_attempted"] = True
+            self.save(state)
+            try:
+                result = self.host.peer("restart-web", timeout=25)
+                if result in ("busy", "already-healthy"):
+                    state["restart_attempted"] = False
+                elif result != "restarted":
+                    raise Unavailable("Primary web restart did not return confirmation.")
+                else:
+                    self.alert(state, "Restarted the primary pilot web service once.")
+            except Unavailable:
+                self.alert(state, "The single primary web restart could not be confirmed.")
+            return
+        self.attempt(state, peer, self.host.local_health(), mode)
+
+    def tick(self):
+        with self.lock("ha-transition", nonblocking=True):
+            state = self.state()
+            settings = self.settings()
+            state["last_check"] = now()
+            try:
+                if state["phase"].startswith("returning") or state.get("requested") == "primary":
+                    self.failback(state)
+                elif state["phase"] != "stable" or state.get("requested") == "standby":
+                    self.attempt(state, self.host.peer_health(), self.host.local_health(), settings["mode"])
+                elif state["owner"] == "standby":
+                    local = self.host.local_health()
+                    state["replication"] = local.get("replication", "Standby MongoDB unavailable")
+                    if (local.get("writable") is True and not BOOT_GRANT.exists()
+                            and not state.get("maintenance") and settings["mode"] == "automatic"):
+                        try:
+                            self.host.standby_role("active")
+                            self.host.storage("start", timeout=45)
+                        except Unavailable:
+                            BOOT_GRANT.unlink(missing_ok=True)
+                            raise
+                        self.host.ready()
+                        self.host.advertise()
+                        self.host.storage("crawler-start", timeout=20)
+                    if local.get("writable") is not True or not self.host.https_ready():
+                        self.alert(state, "Active standby health degraded. Automatic failback is disabled.")
+                else:
+                    with ThreadPoolExecutor(max_workers=2) as probes:
+                        peer_probe = probes.submit(self.host.peer_health)
+                        web_probe = probes.submit(self.host.https_ready)
+                        peer = peer_probe.result()
+                        healthy = web_probe.result()
+                    state["replication"] = peer.get("replication", "Unknown") if peer else "Primary unreachable"
+                    if not state.get("maintenance"):
+                        self.primary_tick(state, peer, healthy, settings["mode"], settings["failure_threshold"])
+            except (Unavailable, KeyError, ValueError, OSError) as error:
+                self.alert(state, str(error) if isinstance(error, Unavailable)
+                           else "Pilot operation could not be verified. Check standby configuration and logs.")
+            self.save(state)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(10)
+        super().setup()
+
+    def log_message(self, *args):
+        pass  # Do not expose credentials or requester metadata to the journal.
+
+    @property
+    def controller(self):
+        return self.server.controller
+
+    def reply(self, code, body):
+        content = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def authorized(self):
+        try:
+            supplied = self.headers.get("Authorization", "").encode()
+            expected = ("Bearer " + secret(self.controller.config["token_file"])).encode()
+            return len(expected) >= 39 and hmac.compare_digest(expected, supplied)
+        except (OSError, KeyError, Unavailable):
+            return False
+
+    def do_GET(self):
+        if not self.authorized():
+            return self.reply(401, {"error": "Authorization required."})
+        if self.path != "/v1/status":
+            return self.reply(404, {"error": "Unknown failover resource."})
+        try:
+            return self.reply(200, self.controller.status())
+        except (OSError, ValueError, Unavailable):
+            return self.reply(503, {"error": "Failover status is unavailable."})
+
+    def do_PUT(self):
+        if not self.authorized():
+            return self.reply(401, {"error": "Authorization required."})
+        if self.path != "/v1/settings":
+            return self.reply(404, {"error": "Unknown failover resource."})
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
+                raise ValueError
+            document = json.loads(self.rfile.read(size))
+            result = self.controller.update(document)
+        except FileExistsError:
+            return self.reply(409, {"error": "Settings changed. Reload before saving."})
+        except (TypeError, ValueError):
+            return self.reply(400, {"error": "Invalid failover settings."})
+        except (OSError, KeyError, Unavailable):
+            return self.reply(503, {"error": "Standby settings or Tailscale approval are unavailable."})
+        return self.reply(200, result)
+
+
+def daemon(controller):
+    cfg = controller.config
+    address = ipaddress.IPv4Address(cfg["listen"])
+    if not address.is_loopback and address not in ipaddress.IPv4Network("100.64.0.0/10"):
+        raise Unavailable("Bind the controller to its private Tailscale or loopback address.")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cfg["cert_file"], cfg["key_file"])
+    server = http.server.ThreadingHTTPServer((str(address), cfg.get("port", 19102)), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    server.controller = controller
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    while True:
+        start = time.monotonic()
+        try:
+            controller.tick()
+        except BlockingIOError:
+            pass  # A local operator changed the requested action.
+        except Exception:
+            print(f"{now()} Controller state unavailable. No takeover was attempted.", flush=True)
+        time.sleep(max(0, 15 - (time.monotonic() - start)))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("daemon")
+    commands.add_parser("status")
+    commands.add_parser("start-primary")
+    commands.add_parser("vcenter-probe")
+    commands.add_parser("switch-to").add_argument("target", choices=["primary", "standby"])
+    commands.add_parser("maintenance").add_argument("mode", choices=["on", "off"])
+    args = parser.parse_args()
+    home = Path(os.environ.get("PILOT_HOME", Path(__file__).resolve().parent)).resolve()
+    config = json.loads((home / "ha.json").read_text())
+    controller = Controller(home, config)
+    if args.command == "daemon":
+        daemon(controller)
+    elif args.command == "vcenter-probe":
+        try:
+            if not controller.host.vcenter_probe():
+                return 1
+        except Exception:
+            return 1
+        print("poweredOff")
+    elif args.command == "status":
+        print(json.dumps(controller.status(), indent=2))
+    elif args.command == "start-primary":
+        controller.start_primary()
+        print("Primary pilot ready locally.")
+    elif args.command == "switch-to":
+        controller.request(args.target)
+        print(f"Queued planned switch to {args.target}.")
+    else:
+        controller.request(args.mode)
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        raise SystemExit(main())
+    except (Unavailable, KeyError, ValueError, OSError) as error:
+        raise SystemExit(str(error) if isinstance(error, Unavailable)
+                         else "Controller configuration or state is unavailable.") from None

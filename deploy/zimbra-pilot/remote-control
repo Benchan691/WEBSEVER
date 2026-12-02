@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Invoked only by the key-pinned, forced-command pilot SSH listener.
+set -euo pipefail
+umask 077
+
+cd -- "$(dirname -- "$0")"
+export PILOT_HOME="$PWD"
+source ./transport
+fence="$PILOT_HOME/state/primary-fenced"
+boot_grant=/run/zimbra-pilot-active
+
+lock_control() {
+    exec 7>/run/lock/zimbra-pilot-control.lock
+    flock -w 12 7
+}
+
+set_role() {
+    local temp
+    temp=$(mktemp "$PILOT_HOME/.role.XXXXXXXX")
+    printf '%s\n' "$1" > "$temp"
+    sync -f "$temp"
+    mv -T -- "$temp" "$PILOT_HOME/role"
+    sync -f "$PILOT_HOME"
+}
+
+wait_ready() {
+    local attempt
+    for attempt in {1..10}; do
+        if ./pilot-mongo ready >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+grant_boot() {
+    pilot_role_is active && [[ ! -e "$fence" ]] || return 75
+    install -m 0600 /dev/null "$boot_grant"
+}
+
+ingress_ready() {
+    local status
+    status=$(curl --silent --show-error --connect-timeout 2 --max-time 4 \
+        --output /dev/null --write-out '%{http_code}' http://127.0.0.1:19101/healthz)
+    [[ "$status" == 200 ]]
+}
+
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    ha-health)
+        mongo=$(./pilot-mongo health)
+        web=false
+        if ingress_ready 2>/dev/null; then web=true; fi
+        python3 -c 'import json,sys; print(json.dumps({**json.loads(sys.argv[1]), "protocol": 1, "web": sys.argv[2] == "true"}))' "$mongo" "$web"
+        ;;
+    ha-ping)
+        printf '%s\n' pilot-ha-v1
+        ;;
+    backup)
+        pilot_start_allowed || exit 75
+        exec ./backup create
+        ;;
+    mongo-health)
+        # Kept for the previously deployed observer during migration.
+        pilot_start_allowed && pilot_mongo_ready || exit 75
+        if flock -n "$PILOT_BACKUP_LOCK" true; then
+            printf '%s\n' ready
+        else
+            printf '%s\n' maintenance
+        fi
+        ;;
+    restart-web)
+        lock_control
+        exec 9>"$PILOT_WRITE_LOCK"
+        if ! flock -n 9; then
+            printf '%s\n' busy
+            exit 0
+        fi
+        pilot_mongo_ready && grant_boot || exit 75
+        if ingress_ready; then
+            printf '%s\n' already-healthy
+        else
+            if [[ -n "$(pilot_compose ps -q --status running web)" ]]; then
+                pilot_compose restart --timeout 12 web >&2
+            fi
+            ./pilot-mongo start >&2
+            printf '%s\n' restarted
+        fi
+        ;;
+    ha-fence)
+        lock_control
+        mkdir -p -- "$PILOT_HOME/state"
+        # Persist before touching services. Reboots and a failed stop stay blocked.
+        install -m 0600 /dev/null "$fence"
+        rm -f -- "$boot_grant"
+        sync -f "$PILOT_HOME/state"
+        set_role standby
+        # stop waits out any backup that passed its eligibility check before
+        # the fence and confirms that no pilot writer remains.
+        ./pilot-mongo stop >&2
+        printf '%s\n' fenced
+        ;;
+    ha-start)
+        lock_control
+        pilot_mongo_ready && grant_boot || exit 75
+        ./pilot-mongo start >&2
+        wait_ready || exit 1
+        printf '%s\n' ready
+        ;;
+    ha-return)
+        lock_control
+        pilot_mongo_ready || exit 75
+        # Only the authoritative standby can request this operation. Its workflow
+        # checks the verified two-member replica and stops its local writers first.
+        set_role active
+        rm -f -- "$fence"
+        sync -f "$PILOT_HOME/state"
+        grant_boot || exit 75
+        ./pilot-mongo start >&2
+        wait_ready || exit 1
+        printf '%s\n' ready
+        ;;
+    ha-advertise)
+        lock_control
+        pilot_start_allowed && pilot_local_web_ready || exit 75
+        [[ ${PILOT_HA_SERVICE:-} =~ ^svc:[a-z][a-z0-9-]+$ ]] || exit 64
+        pilot_compose exec -T tailscale tailscale serve --yes --service="$PILOT_HA_SERVICE" \
+            --https=443 http://127.0.0.1:19101 >&2
+        ;;
+    ha-crawler-start)
+        lock_control
+        pilot_start_allowed && pilot_mongo_ready || exit 75
+        ./pilot-mongo crawler-start >&2
+        ;;
+    *)
+        printf '%s\n' 'Unknown pilot operation.' >&2
+        exit 64
+        ;;
+esac

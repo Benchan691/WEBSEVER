@@ -1,0 +1,15 @@
+[Unit]
+Description=Testnews standby failover controller
+Wants=network-online.target
+After=network-online.target tailscaled.service docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zimbra-pilot
+ExecStart=/opt/zimbra-pilot/pilot-ha daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
