@@ -16,4 +16,37 @@ if (( $# == 0 )); then
 fi
 pilot_store_crawler
 export COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}"
-pilot_compose --profile crawler run --rm --no-deps -T crawler "$@"
+runner="zimbra-pilot-crawler-$(date +%s)-$$"
+
+cleanup_runner() {
+    local result=$?
+    local running
+    trap - EXIT
+    if running=$(docker container inspect --format '{{.State.Running}}' "$runner" 2>/dev/null); then
+        if [[ "$running" == true ]]; then
+            docker container stop --time 8 "$runner" >/dev/null 2>&1 || :
+        fi
+        docker container rm "$runner" >/dev/null 2>&1 || :
+    fi
+    exit "$result"
+}
+
+trap cleanup_runner EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The runner is detached so the Docker CLI cannot interrupt it while relaying logs.
+pilot_compose --profile crawler run --detach --no-deps --name "$runner" crawler "$@" >/dev/null
+while true; do
+    state=$(docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$runner")
+    read -r status result <<< "$state"
+    case "$status" in
+        created|running|restarting) sleep 2 ;;
+        exited|dead) break ;;
+        *) printf 'Unexpected crawler container state: %s\n' "$status" >&2; exit 1 ;;
+    esac
+done
+
+docker container logs "$runner" || :
+printf 'Cyberclawer finished with exit status %s.\n' "$result"
+exit "$result"
