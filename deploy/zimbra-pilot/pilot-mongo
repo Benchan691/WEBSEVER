@@ -12,8 +12,21 @@ fail() {
     exit 1
 }
 
+three_members() {
+    awk -F= '$1 ~ /^[[:space:]]*PILOT_MONGO_THIRD[[:space:]]*$/ {
+        if ($2 ~ /[^[:space:]]/) found = 1
+    } END { exit !found }' "$PILOT_HOME/.env"
+}
+
+require_legacy_mongo() {
+    if three_members; then
+        fail "This recovery command is for the old pair. A three-member pilot uses replica-set elections."
+    fi
+}
+
 prepare_files() {
     python3 - "$PILOT_HOME" <<'PY'
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -38,10 +51,25 @@ names = read_env(".env")
 credentials = read_env("mongo-admin.env")
 host = names.get("PILOT_MONGO_MEMBER", "")
 peer = names.get("PILOT_MONGO_PEER", "")
-if not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+", host) or not re.fullmatch(
-    r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+", peer
-) or host == peer:
-    raise SystemExit("Both pilot MongoDB members require distinct DNS aliases.")
+third = names.get("PILOT_MONGO_THIRD", "")
+members = [host, peer] + ([third] if third else [])
+label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+if not all(re.fullmatch(rf"(?:{label}\.)+{label}", name) and len(name) <= 253 for name in members):
+    raise SystemExit("Pilot MongoDB members require qualified DNS aliases.")
+if len({name.lower() for name in members}) != len(members):
+    raise SystemExit("Pilot MongoDB members require distinct DNS aliases.")
+if third:
+    private = [IPv4Network(block) for block in
+               ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
+    try:
+        addresses = [IPv4Address(names[key]) for key in
+                     ("PILOT_MONGO_LISTEN", "PILOT_MONGO_PEER_ADDRESS", "PILOT_MONGO_THIRD_ADDRESS")]
+    except (KeyError, ValueError):
+        raise SystemExit("Set all three pilot MongoDB private addresses.") from None
+    if len(set(addresses)) != 3 or not all(any(ip in net for net in private) for ip in addresses):
+        raise SystemExit("Three-member MongoDB requires distinct private LAN or Tailscale addresses.")
+elif names.get("PILOT_MONGO_THIRD_ADDRESS"):
+    raise SystemExit("Set both PILOT_MONGO_THIRD and PILOT_MONGO_THIRD_ADDRESS.")
 admin = credentials["MONGO_INITDB_ROOT_USERNAME"]
 user = credentials["PILOT_MONGO_APP_USERNAME"]
 password = credentials["PILOT_MONGO_APP_PASSWORD"]
@@ -66,9 +94,11 @@ write("private/mongo-tools.yml", json.dumps({
     "uri": prefix + "?authSource=admin&directConnection=true&tls=true"
     "&tlsCAFile=/run/pilot-mongo/ca.pem&serverSelectionTimeoutMS=4000"
 }) + "\n")
-prefix = f"mongodb://{quote(user)}:{quote(password)}@{host}:27117/"
+seeds = ",".join(f"{name}:27117" for name in members) if third else f"{host}:27117"
+topology = "replicaSet=testnews" if third else "directConnection=true"
+prefix = f"mongodb://{quote(user)}:{quote(password)}@{seeds}/"
 write("mongo-app.env", "MONGO_URI=" + prefix +
-      "?authSource=admin&directConnection=true&tls=true&tlsCAFile=/run/pilot/mongo-ca.pem"
+      f"?authSource=admin&{topology}&tls=true&tlsCAFile=/run/pilot/mongo-ca.pem"
       "&w=majority&journal=true&wtimeoutMS=5000&serverSelectionTimeoutMS=4000\n")
 PY
 }
@@ -82,6 +112,19 @@ mongo_tool() {
     local tool="$1"
     shift
     pilot_compose exec -T mongo "$tool" --config /run/pilot-mongo/tools.yml "$@"
+}
+
+quorum_status() {
+    local container
+    container="$(pilot_compose ps --status running -q mongo)" || return
+    if [[ -n "$container" ]]; then
+        mongo_js quorum
+    else
+        # The local data disk may be unavailable while the other two members can still serve.
+        pilot_compose run --rm -T --no-deps --pull never --entrypoint mongosh \
+            -e PILOT_MONGO_ACTION=quorum mongo-client \
+            --norc --quiet --nodb --file /run/pilot-mongo/control.js </dev/null
+    fi
 }
 
 wait_for() {
@@ -108,6 +151,13 @@ status_matches() {
 
 health() {
     local json single=false maintenance=false
+    if three_members; then
+        if ! json="$(quorum_status 2>/dev/null)"; then
+            json='{"writable":false,"db_reachable":false,"local_primary":false,"recoverable":false,"replication":"no-majority","lag_seconds":null,"maintenance":false}'
+        fi
+        printf '%s\n' "$json"
+        return
+    fi
     json="$(local_status 2>/dev/null)" || json='{}'
     if [[ -s "$state/local-recovery" && -s "$state/mongo-volume" ]] && \
         cmp -s "$state/local-recovery" "$state/mongo-volume"; then
@@ -127,6 +177,7 @@ ready = status.get("allReady", False)
 secondary = status.get("state") == 2
 print(json.dumps({
     "writable": status.get("state") == 1 and (single or ready),
+    "local_primary": status.get("state") == 1,
     "recoverable": bool(status.get("recoverable") or single),
     "db_reachable": bool(status),
     "replication": (
@@ -177,7 +228,16 @@ PY
 start_db() {
     prepare_files
     pilot_compose up -d --no-deps --no-build --pull never mongo >&2
-    wait_for 35 mongo_js ping || fail "Pilot MongoDB did not accept an authenticated connection."
+    if [[ "${PILOT_MONGO_ONLY:-0}" == 1 ]]; then
+        # A fresh member's replicated user catalogue is not ready until initial sync.
+        wait_for 35 pilot_compose exec -T mongo sh -c '
+            exec mongosh --quiet --tls --tlsCAFile /run/pilot-mongo/ca.pem \
+                --host "$PILOT_MONGO_MEMBER" --port 27117 \
+                --eval "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)"
+        ' </dev/null || fail "The data-only member did not start its private TLS listener."
+    else
+        wait_for 35 mongo_js ping || fail "Pilot MongoDB did not accept an authenticated connection."
+    fi
 }
 
 initialize_single_db() {
@@ -193,6 +253,7 @@ start_single_db() {
 }
 
 prepare_restore() {
+    require_legacy_mongo
     assert_no_writers
     start_db
     local layout
@@ -248,6 +309,7 @@ restore_archive() {
 }
 
 recover() {
+    require_legacy_mongo
     [[ "${PILOT_ISOLATION_VERIFIED:-}" == 1 ]] && pilot_role_is standby ||
         fail "Recovery requires the standby role and verified primary isolation."
     assert_no_writers
@@ -337,6 +399,13 @@ stop_app() {
 
 case "${1:-}" in
     health) health ;;
+    local-primary)
+        status_matches localPrimary
+        ;;
+    quorum)
+        three_members || fail "Quorum probe requires three configured members."
+        quorum_status
+        ;;
     ready) pilot_start_allowed && pilot_local_web_ready && pilot_mongo_ready ;;
     start) start_app ;;
     stop) stop_app ;;
@@ -348,18 +417,42 @@ case "${1:-}" in
         ;;
     replica) start_db ;;
     init)
+        require_legacy_mongo
         assert_no_writers
         start_single_db
         ;;
     prepare-restore) prepare_restore ;;
     peer)
+        require_legacy_mongo
         mongo_js peer
         wait_for 90 mongo_js peer || fail "The new secondary is still syncing. Retry pilot-mongo peer."
         wait_for 20 status_matches allReady || fail "Two voting replicas are not ready."
         mongo_js durability
         rm -f -- "$state/local-recovery"
         ;;
+    add-voter)
+        three_members && [[ "${PILOT_MONGO_ONLY:-0}" != 1 ]] ||
+            fail "Run add-voter on the current pilot MongoDB primary with a third private member configured."
+        assert_no_writers
+        # Membership changes are ordinary reconfigurations. Keep both old voters
+        # online while the new copy joins, syncs, and gains its vote.
+        mongo_js add-voter || [[ $? == 75 ]] || fail "Could not begin the third member reconfiguration."
+        wait_for 600 mongo_js add-voter || fail "The third MongoDB member is still syncing. Retry add-voter."
+        wait_for 40 status_matches threeReady || fail "All three MongoDB voters did not become ready."
+        mongo_js durability
+        mongo_js mark-quorum
+        quorum_status
+        ;;
+    remove-voter)
+        three_members && [[ "${PILOT_MONGO_ONLY:-0}" != 1 ]] ||
+            fail "Run remove-voter on the current pilot MongoDB primary."
+        assert_no_writers
+        mongo_js remove-voter || [[ $? == 75 ]] || fail "Could not begin removing the third MongoDB member."
+        wait_for 40 mongo_js remove-voter || fail "MongoDB did not commit removal of the third voter."
+        wait_for 40 status_matches writablePair || fail "Both surviving MongoDB voters did not become ready."
+        ;;
     rejoin)
+        require_legacy_mongo
         [[ -e "$state/primary-fenced" ]] || fail "Fence the recovered primary before preparing a fresh replica."
         assert_no_writers
         mkdir -p -- "$state"
@@ -369,6 +462,7 @@ case "${1:-}" in
         start_db
         ;;
     rejoin-ready)
+        require_legacy_mongo
         [[ -e "$state/primary-fenced" ]] && pilot_role_is standby ||
             fail "The primary must stay fenced during replica preparation."
         assert_no_writers
@@ -377,6 +471,7 @@ case "${1:-}" in
         printf '%s\n' fenced-rejoin-ready
         ;;
     fence-replica)
+        require_legacy_mongo
         container="$(pilot_compose ps -q mongo)"
         [[ "$container" =~ ^[[:xdigit:]]{12,64}$ ]] ||
             fail "Could not identify the running pilot MongoDB replica."
@@ -384,9 +479,11 @@ case "${1:-}" in
         docker update --restart=no "$container" >&2
         ;;
     handover-ready)
+        require_legacy_mongo
         pilot_start_allowed && pilot_mongo_ready && status_matches allReady && printf '%s\n' ready
         ;;
     handover-db)
+        require_legacy_mongo
         assert_no_writers
         if ! status_matches peerPrimary; then
             if ! mongo_js elect-peer; then
@@ -409,9 +506,13 @@ case "${1:-}" in
         mongo_tool mongorestore --archive --gzip --stopOnError --nsInclude "$2.*" \
             --writeConcern='{"w":"majority","j":true,"wtimeout":5000}'
         ;;
-    empty|drop-test-data|lock|unlock) mongo_js "$1" ;;
+    drop-test-data)
+        require_legacy_mongo
+        mongo_js "$1"
+        ;;
+    empty|lock|unlock) mongo_js "$1" ;;
     *)
-        printf '%s\n' "Usage: pilot-mongo {health|ready|start|stop|crawler-start|replica|init|prepare-restore|peer|rejoin|handover-ready|handover-db|recover}" >&2
+        printf '%s\n' "Usage: pilot-mongo {health|quorum|local-primary|ready|start|stop|crawler-start|replica|init|prepare-restore|peer|add-voter|remove-voter|rejoin|handover-ready|handover-db|recover}" >&2
         exit 64
         ;;
 esac

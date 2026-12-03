@@ -2,49 +2,14 @@ name: zimbra-pilot
 
 services:
   mongo:
-    image: ${PILOT_MONGO_IMAGE:?Set the pilot MongoDB image}
-    restart: unless-stopped
-    env_file: mongo-admin.env
-    environment:
-      PILOT_MONGO_MEMBER: ${PILOT_MONGO_MEMBER:?Set the local MongoDB DNS name}
-      PILOT_MONGO_PEER: ${PILOT_MONGO_PEER:?Set the peer MongoDB DNS name}
-    command:
-      - mongod
-      - --bind_ip_all
-      - --port
-      - "27117"
-      - --replSet
-      - testnews
-      - --keyFile
-      - /run/pilot-mongo/keyfile
-      - --tlsMode
-      - requireTLS
-      - --tlsCAFile
-      - /run/pilot-mongo/ca.pem
-      - --tlsCertificateKeyFile
-      - /run/pilot-mongo/server.pem
-      - --tlsAllowConnectionsWithoutCertificates
-      - --wiredTigerCacheSizeGB
-      - "1"
-    ports:
-      - "${PILOT_MONGO_LISTEN:?Set the local private IP}:27117:27117"
-    extra_hosts:
-      - "${PILOT_MONGO_PEER}=${PILOT_MONGO_PEER_ADDRESS:?Set the peer private IP}"
-    networks:
-      default:
-        aliases: ["${PILOT_MONGO_MEMBER}"]
-    volumes:
-      - mongo-data:/data/db
-      - ./private/mongo-keyfile:/run/pilot-mongo/keyfile:ro
-      - ./private/mongo-ca.pem:/run/pilot-mongo/ca.pem:ro
-      - ./private/mongo-server.pem:/run/pilot-mongo/server.pem:ro
-      - ./private/mongo-tools.yml:/run/pilot-mongo/tools.yml:ro
-      - ./mongo-control.js:/run/pilot-mongo/control.js:ro
-    healthcheck:
-      test: [CMD-SHELL, 'mongosh --quiet --tls --tlsCAFile /run/pilot-mongo/ca.pem --host "$${PILOT_MONGO_MEMBER}" --port 27117 --eval "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)"']
-      interval: 10s
-      timeout: 5s
-      retries: 10
+    extends:
+      file: compose.mongo.yml
+      service: mongo
+
+  mongo-client:
+    extends:
+      file: compose.mongo.yml
+      service: mongo-client
 
   smtp:
     image: ${PILOT_SMTP_IMAGE:?Set the pilot SMTP image}
@@ -71,6 +36,9 @@ services:
       SMTP_USE_SSL: "false"
       ZIMBRA_FOLDER_NAME: news-test
       ZIMBRA_VERIFY_TLS: "true"
+    extra_hosts:
+      - "${PILOT_MONGO_PEER}:${PILOT_MONGO_PEER_ADDRESS:?Set the peer private IP}"
+      - "${PILOT_MONGO_THIRD:-unset-testnews-mongo.invalid}:${PILOT_MONGO_THIRD_ADDRESS:-127.0.0.2}"
     volumes:
       - ./private/mongo-ca.pem:/run/pilot/mongo-ca.pem:ro
       - ./private/portal:/run/pilot/operations:ro
@@ -89,6 +57,9 @@ services:
     environment:
       MONGO_DB: vulnerabilities_zimbra_test
       MONGO_COLLECTION: news
+    extra_hosts:
+      - "${PILOT_MONGO_PEER}:${PILOT_MONGO_PEER_ADDRESS:?Set the peer private IP}"
+      - "${PILOT_MONGO_THIRD:-unset-testnews-mongo.invalid}:${PILOT_MONGO_THIRD_ADDRESS:-127.0.0.2}"
     volumes:
       - ./private/mongo-ca.pem:/run/pilot/mongo-ca.pem:ro
       - ./state/crawler:/app/data

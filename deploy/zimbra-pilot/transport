@@ -13,7 +13,9 @@ fi
 pilot_compose() {
     local -a files=(--file "$PILOT_HOME/compose.yml")
     local selected="${PILOT_MONGO_VOLUME_OVERRIDE:-}"
-    if [[ -f "$PILOT_HOME/compose.override.yml" ]]; then
+    if [[ "${PILOT_MONGO_ONLY:-0}" == 1 ]]; then
+        files=(--file "$PILOT_HOME/compose.mongo.yml")
+    elif [[ -f "$PILOT_HOME/compose.override.yml" ]]; then
         files+=(--file "$PILOT_HOME/compose.override.yml")
     fi
     if [[ -z "$selected" && -r "$PILOT_HOME/state/mongo-volume" ]]; then
