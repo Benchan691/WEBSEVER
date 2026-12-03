@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 source ./transport
 exec 9>"$PILOT_WRITE_LOCK"
-flock -x 9
+flock -x -w 120 -E 75 9
 
 quorum=${PILOT_QUORUM_CRAWLER:-0}
 runner=
