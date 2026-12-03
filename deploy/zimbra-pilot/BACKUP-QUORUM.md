@@ -9,6 +9,10 @@ The `backup-quorum` script is for the dedicated three-member `testnews` replica 
 - `./backup-quorum create` streams the dump into an encrypted candidate. Its output path becomes usable only after the MongoDB checks, age decryption, and streaming checksum verification all succeed. No plaintext dump is written to disk.
 - Run `./backup-quorum verify /absolute/path/to/candidate-*.tar.age`, passing one explicit filename. Confirm an isolated restore before the first cutover or backup-format change. Then run `./backup-quorum commit /absolute/path/to/candidate-*.tar.age` with that filename. Commit verifies the candidate again, rejects an older or equal snapshot, and atomically replaces `latest.tar.age` after the candidate is flushed to disk. A failed candidate leaves the previous committed backup available. Other archives are independent of this retention policy. Schedule acquisition and explicit commit, and alert on failures or old snapshots.
 
+## Keep one off-host copy
+
+Install `receive-quorum-backup` as a root-owned executable on the recovery host. Give the backup host a dedicated SSH key that uses that forced command, a source-address restriction, and `restrict`. Keep the pinned receiver host key and the sender's private key in `private/backup-offsite-known-hosts` and `private/backup-offsite-ssh`. Set `PILOT_QUORUM_OFFSITE` to the restricted account and host. Run `backup-quorum-offsite` as the service's `ExecStartPost` after a verified local commit. The receiver replaces its copy only after the encrypted bytes match the expected SHA-256 digest. Keep the age recovery identity separately.
+
 ## Test a restore
 
 Use a clean, disposable MongoDB replica member on an isolated recovery host, with matching MongoDB and Database Tools versions. The example assumes it listens only on loopback port `37117`, has no application user traffic, and accepts local restore commands. Verify that address belongs to the disposable deployment before restoring.
