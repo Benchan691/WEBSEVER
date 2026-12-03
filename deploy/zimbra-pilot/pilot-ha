@@ -553,7 +553,14 @@ class Controller:
                         web_probe = probes.submit(self.host.https_ready, "primary")
                         peer = peer_probe.result()
                         healthy = web_probe.result()
-                    state["replication"] = peer.get("replication", "Unknown") if peer else "Primary unreachable"
+                    # The primary's lease-health response reports service health, not
+                    # replica state. Read replication from the standby's local MongoDB
+                    # health so Operations does not show "Unknown" while the copy is
+                    # current (or hide an unavailable local replica).
+                    local = self.host.local_health()
+                    state["replication"] = local.get("replication") or (
+                        peer.get("replication", "Unknown") if peer else "Primary unreachable"
+                    )
                     if not state.get("maintenance"):
                         self.primary_tick(state, peer, healthy, settings["mode"], settings["failure_threshold"])
             except (Unavailable, KeyError, ValueError, OSError) as error:
