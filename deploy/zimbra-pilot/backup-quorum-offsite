@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+source ./transport
+file="${PILOT_QUORUM_BACKUP_DIR:-$PILOT_HOME/state/quorum-backups}/latest.tar.age"
+./backup-quorum verify "$file" >&2
+read -r checksum _ < <(sha256sum -- "$file")
+exec ssh -F /dev/null -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=2 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$PILOT_HOME/private/backup-offsite-known-hosts" \
+    -i "$PILOT_HOME/private/backup-offsite-ssh" "${PILOT_QUORUM_OFFSITE:?Set the independent archive receiver}" \
+    "$checksum" < "$file"

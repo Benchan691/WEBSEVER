@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Forced SSH command for a verified encrypted Testnews backup."""
+from pathlib import Path
+import fcntl
+import hashlib
+import os
+import re
+import sys
+import tempfile
+
+os.umask(0o077)
+expected = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+if not re.fullmatch(r"[a-f0-9]{64}", expected):
+    raise SystemExit("Expected a SHA-256 digest")
+store = Path.home() / ".testnews-recovery"
+if store.is_symlink():
+    raise SystemExit("Invalid recovery directory")
+store.mkdir(mode=0o700, exist_ok=True)
+if store.stat().st_mode & 0o077:
+    raise SystemExit("The recovery directory must be private")
+with (store / ".receive.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fd, filename = tempfile.mkstemp(dir=store, prefix=".candidate-")
+    staged = Path(filename)
+    try:
+        count = 0
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "wb") as output:
+            header = sys.stdin.buffer.read(len(b"age-encryption.org/v1\n"))
+            if header != b"age-encryption.org/v1\n":
+                raise SystemExit("Expected an age-encrypted archive")
+            output.write(header)
+            digest.update(header)
+            for block in iter(lambda: sys.stdin.buffer.read(1024 * 1024), b""):
+                count += len(block)
+                if count > 8 * 1024**3:
+                    raise SystemExit("Backup exceeds the configured size limit")
+                digest.update(block)
+                output.write(block)
+            output.flush()
+            os.fsync(output.fileno())
+        if digest.hexdigest() != expected:
+            raise SystemExit("Backup checksum differs")
+        os.replace(staged, store / "latest.tar.age")
+        parent = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        staged.unlink(missing_ok=True)
+print("Stored the verified Testnews backup")
