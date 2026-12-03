@@ -18,14 +18,25 @@ bounded() {
 }
 
 coordinate() {
-    bounded "$2" bash -c '
+    local helper="zimbra-pilot-coord-$$-$RANDOM" status result
+    if ! bounded 12 bash -c '
         . ./transport
-        pilot_compose run --rm -T --no-deps --pull never --entrypoint mongosh \
+        pilot_compose run --detach --name "$5" --no-deps --pull never --entrypoint mongosh \
             -v "$PILOT_HOME/crawler-coordination.js:/run/pilot-coordination.js:ro" \
             -v "$1:/run/pilot-checkpoint:rw" \
             -e "PILOT_CRAWLER_TOKEN=$2" -e "PILOT_CRAWLER_ACTION=$3" -e "PILOT_MONGO_SEEDS=$4" \
             mongo-client --norc --quiet --nodb --file /run/pilot-coordination.js
-    ' pilot-crawler "$transfer" "$token" "$1" "$PILOT_MONGO_SEEDS" >&2
+    ' pilot-crawler "$transfer" "$token" "$1" "$PILOT_MONGO_SEEDS" "$helper" >/dev/null; then
+        bounded 5 docker rm -f "$helper" >/dev/null 2>&1 || :
+        return 1
+    fi
+    result=0
+    status=$(bounded "$2" docker wait "$helper") || result=$?
+    bounded 5 docker logs --tail 20 "$helper" >&2 || :
+    bounded 5 docker rm -f "$helper" >/dev/null 2>&1 || :
+    if (( result )); then return "$result"; fi
+    [[ "$status" =~ ^[0-9]+$ ]] || return 1
+    return "$status"
 }
 
 coordinate_with_permit() {
@@ -44,7 +55,9 @@ deadline = int(sys.argv[2]) + 75_000_000_000
 if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
     raise SystemExit(75)
 temp = directory / 'permit.new'
-temp.write_text(f'{os.stat("/proc/self/ns/time").st_ino} {deadline}\n')
+offsets = [line.split() for line in Path('/proc/self/timens_offsets').read_text().splitlines()]
+offset = tuple(int(value) for value in next(line[1:] for line in offsets if line[0] == 'boottime'))
+temp.write_text(f'{offset[0]} {offset[1]} {deadline}\n')
 os.replace(temp, directory / 'permit')
 PY
 }
@@ -156,13 +169,14 @@ import sys
 import time
 
 permit = Path('/run/pilot-permit/permit')
-namespace = os.stat('/proc/self/ns/time').st_ino
+offsets = [line.split() for line in Path('/proc/self/timens_offsets').read_text().splitlines()]
+offset = tuple(int(value) for value in next(line[1:] for line in offsets if line[0] == 'boottime'))
 
 
 def allowed():
     try:
-        issuer, deadline = map(int, permit.read_text().split())
-        return issuer == namespace and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < deadline
+        seconds, nanoseconds, deadline = map(int, permit.read_text().split())
+        return (seconds, nanoseconds) == offset and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < deadline
     except (OSError, ValueError):
         return False
 
