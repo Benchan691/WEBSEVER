@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+systemctl is-active --quiet testnews-edge-vip.socket
+status=$(curl --noproxy '*' --silent --show-error --max-time 1.5 \
+    --cacert @CONFIG_DIR@/client-ca.pem \
+    --connect-to @VIP@:443:127.0.0.1:19443 \
+    --output /dev/null --write-out '%{http_code}' \
+    https://@VIP@/__testnews_edge_health)
+test "$status" = 200

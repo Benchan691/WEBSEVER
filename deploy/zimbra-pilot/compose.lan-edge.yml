@@ -1,0 +1,17 @@
+# Include as compose.override.yml on the two application hosts after migration.
+services:
+  web:
+    restart: unless-stopped
+    environment:
+      PILOT_REPLICA_READINESS: "1"
+      RUST_DURABLE_REPORT_JOBS: "1"
+  lan-ingress:
+    image: ${PILOT_INGRESS_IMAGE:?Set the pilot ingress image}
+    hostname: ${PILOT_INGRESS_HOSTNAME:?Set the pilot node name}
+    restart: unless-stopped
+    ports:
+      - "${PILOT_LAN_ADDRESS:?Set the application host LAN address}:19103:8443"
+    volumes:
+      - ./lan-ingress.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./private/lan-backend.crt:/run/testnews/lan.crt:ro
+      - ./private/lan-backend.key:/run/testnews/lan.key:ro

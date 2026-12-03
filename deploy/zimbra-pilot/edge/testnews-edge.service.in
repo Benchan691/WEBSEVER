@@ -1,0 +1,19 @@
+[Unit]
+Description=Independent Testnews HTTPS proxy
+After=network.target
+
+[Service]
+Type=simple
+User=haproxy
+Group=haproxy
+ExecStartPre=/usr/sbin/haproxy -c -f @CONFIG_DIR@/haproxy.cfg
+ExecStart=/usr/sbin/haproxy -W -db -f @CONFIG_DIR@/haproxy.cfg
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

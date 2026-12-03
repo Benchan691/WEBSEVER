@@ -1,0 +1,15 @@
+[Unit]
+Description=Testnews LAN virtual IP failover
+Wants=network-online.target testnews-edge-vip.socket
+After=network-online.target testnews-edge-vip.socket
+
+[Service]
+Type=simple
+RuntimeDirectory=testnews-edge
+ExecStartPre=/usr/sbin/keepalived --config-test --use-file=@CONFIG_DIR@/keepalived.conf
+ExecStart=/usr/sbin/keepalived --dont-fork --log-console --vrrp --use-file=@CONFIG_DIR@/keepalived.conf --pid=/run/testnews-edge/keepalived.pid --vrrp_pid=/run/testnews-edge/vrrp.pid
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

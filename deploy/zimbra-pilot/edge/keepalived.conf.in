@@ -1,0 +1,35 @@
+global_defs {
+    router_id TESTNEWS_@IDENTITY@
+    enable_script_security
+    script_user root
+}
+
+vrrp_script testnews_edge_ready {
+    script "@CONFIG_DIR@/check-edge"
+    interval 2
+    timeout 2
+    fall 2
+    rise 2
+    init_fail
+}
+
+vrrp_instance TESTNEWS_HTTPS {
+    state BACKUP
+    version 3
+    interface @INTERFACE@
+    virtual_router_id @VRID@
+    priority @PRIORITY@
+    advert_int 1
+    nopreempt
+    unicast_src_ip @LOCAL@
+    check_unicast_src
+    unicast_peer {
+        @PEER@
+    }
+    virtual_ipaddress {
+        @VIP@/32 dev @INTERFACE@
+    }
+    track_script {
+        testnews_edge_ready
+    }
+}

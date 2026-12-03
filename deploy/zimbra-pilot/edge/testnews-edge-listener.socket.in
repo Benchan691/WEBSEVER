@@ -1,0 +1,12 @@
+[Unit]
+Description=Testnews HTTPS listener at @LISTEN_ADDRESS@
+Requires=testnews-edge.service
+After=testnews-edge.service
+
+[Socket]
+ListenStream=@LISTEN_ADDRESS@:443
+FreeBind=yes
+Service=testnews-edge-@LISTENER@.service
+
+[Install]
+WantedBy=sockets.target
