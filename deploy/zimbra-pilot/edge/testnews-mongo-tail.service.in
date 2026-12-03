@@ -1,0 +1,10 @@
+[Unit]
+Description=Forward the remote voter to the local Testnews MongoDB listener
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd @LAN_IP@:27117
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

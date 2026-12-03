@@ -6,7 +6,191 @@ source ./transport
 exec 9>"$PILOT_WRITE_LOCK"
 flock -x 9
 
-if ! pilot_start_allowed || ! pilot_mongo_ready; then
+quorum=${PILOT_QUORUM_CRAWLER:-0}
+runner=
+runner_started=0
+transfer=
+leased=0
+umask 077
+
+bounded() {
+    timeout --kill-after=3s "$@"
+}
+
+coordinate() {
+    bounded "$2" bash -c '
+        . ./transport
+        pilot_compose run --rm -T --no-deps --pull never --entrypoint mongosh \
+            -v "$PILOT_HOME/crawler-coordination.js:/run/pilot-coordination.js:ro" \
+            -v "$1:/run/pilot-checkpoint:rw" \
+            -e "PILOT_CRAWLER_TOKEN=$2" -e "PILOT_CRAWLER_ACTION=$3" -e "PILOT_MONGO_SEEDS=$4" \
+            mongo-client --norc --quiet --nodb --file /run/pilot-coordination.js
+    ' pilot-crawler "$transfer" "$token" "$1" "$PILOT_MONGO_SEEDS" >&2
+}
+
+coordinate_with_permit() {
+    local started
+    started="$(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_BOOTTIME))')"
+    coordinate "$1" "$2" || return $?
+    # Use the request start time so network latency can only shorten local authorization.
+    python3 - "$transfer" "$started" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+directory = Path(sys.argv[1])
+deadline = int(sys.argv[2]) + 75_000_000_000
+if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+    raise SystemExit(75)
+temp = directory / 'permit.new'
+temp.write_text(f'{os.stat("/proc/self/ns/time").st_ino} {deadline}\n')
+os.replace(temp, directory / 'permit')
+PY
+}
+
+check_archive() {
+    python3 - "$transfer/crawler.tar.gz" "${1:-}" <<'PY'
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import sys
+import tarfile
+
+directory = Path(sys.argv[2]) if sys.argv[2] else None
+remaining = 2 * 1024**3
+with tarfile.open(sys.argv[1], 'r|gz') as archive:
+    for entry in archive:
+        path = PurePosixPath(entry.name)
+        if path.is_absolute() or '..' in path.parts or not (entry.isdir() or entry.isfile()):
+            raise SystemExit('Unsafe crawler checkpoint path')
+        if entry.isfile():
+            remaining -= entry.size
+            if not path.parts or entry.size < 0 or remaining < 0:
+                raise SystemExit('Crawler checkpoint exceeds the unpacked size limit')
+        if directory is None:
+            continue
+        target = directory.joinpath(*path.parts)
+        if entry.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(entry) as source, target.open('xb') as output:
+                shutil.copyfileobj(source, output)
+            os.utime(target, (entry.mtime, entry.mtime))
+PY
+}
+
+cleanup_runner() {
+    local result=$? running
+    trap - EXIT
+    if (( runner_started )); then
+        if running=$(bounded 10 docker container inspect --format '{{.State.Running}}' "$runner" 2>/dev/null); then
+            if [[ "$running" == true ]] && ! bounded 12 docker container stop --time 8 "$runner" >/dev/null 2>&1; then
+                leased=0
+                result=1
+            fi
+            if ! bounded 10 docker container rm "$runner" >/dev/null 2>&1; then
+                leased=0
+            fi
+        else
+            # Do not hand over a lease when Docker cannot confirm the old runner stopped.
+            leased=0
+        fi
+    fi
+    if (( leased )); then coordinate release 15 || :; fi
+    if [[ -n "$transfer" ]]; then rm -r -- "$transfer"; fi
+    exit "$result"
+}
+
+trap cleanup_runner EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ "$quorum" == 1 ]]; then
+    : "${PILOT_MONGO_SEEDS:?Configure all three MongoDB aliases and ports}"
+    python3 - "$PILOT_MONGO_SEEDS" <<'PY'
+import re
+import sys
+
+seeds = sys.argv[1].lower().split(',')
+label = r'[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?'
+hostname = re.compile(rf'(?:{label}\.)+{label}:27117')
+if len(seeds) != 3 or len(set(seeds)) != 3 or not all(map(hostname.fullmatch, seeds)):
+    sys.exit('Configure three distinct MongoDB DNS aliases on port 27117.')
+PY
+    token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    transfer="$(mktemp -d "$PILOT_HOME/state/crawler-transfer.XXXXXXXX")"
+    if coordinate_with_permit acquire 20; then
+        leased=1
+    else
+        result=$?
+        if [[ "$result" == 75 ]]; then exit 0; fi
+        exit "$result"
+    fi
+    coordinate restore 70
+    if [[ -f "$transfer/crawler.tar.gz" ]]; then
+        mkdir -- "$transfer/tree"
+        check_archive "$transfer/tree"
+        coordinate_with_permit renew 15
+        if [[ -d "$PILOT_HOME/state/crawler" ]]; then
+            mv -T -- "$PILOT_HOME/state/crawler" "$transfer/previous"
+        fi
+        if ! mv -T -- "$transfer/tree" "$PILOT_HOME/state/crawler"; then
+            if [[ -d "$transfer/previous" ]]; then
+                mv -T -- "$transfer/previous" "$PILOT_HOME/state/crawler"
+            fi
+            exit 1
+        fi
+    else
+        coordinate_with_permit renew 15
+    fi
+    # Enforce the last acknowledged permit even if the host or Docker client loses
+    # control of a running container. The read-only mount cannot be renewed by it.
+    cat > "$transfer/watchdog.py" <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+permit = Path('/run/pilot-permit/permit')
+namespace = os.stat('/proc/self/ns/time').st_ino
+
+
+def allowed():
+    try:
+        issuer, deadline = map(int, permit.read_text().split())
+        return issuer == namespace and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < deadline
+    except (OSError, ValueError):
+        return False
+
+
+def shutdown(*_):
+    raise SystemExit(75)
+
+
+signal.signal(signal.SIGTERM, shutdown)
+signal.signal(signal.SIGINT, shutdown)
+if not allowed():
+    raise SystemExit(75)
+runner = subprocess.Popen(['vuln-scrape', *sys.argv[1:]], start_new_session=True)
+try:
+    while runner.poll() is None:
+        if not allowed():
+            print('Cyberclawer lease expired; stopping crawler.', file=sys.stderr)
+            raise SystemExit(75)
+        time.sleep(0.25)
+    raise SystemExit(runner.returncode)
+finally:
+    try:
+        os.killpg(runner.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    runner.wait()
+PY
+elif ! pilot_start_allowed || ! pilot_mongo_ready; then
     echo 'Cyberclawer requires the active, writable pilot.' >&2
     exit 75
 fi
@@ -18,31 +202,30 @@ pilot_store_crawler
 export COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}"
 runner="zimbra-pilot-crawler-$(date +%s)-$$"
 
-cleanup_runner() {
-    local result=$?
-    local running
-    trap - EXIT
-    if running=$(docker container inspect --format '{{.State.Running}}' "$runner" 2>/dev/null); then
-        if [[ "$running" == true ]]; then
-            docker container stop --time 8 "$runner" >/dev/null 2>&1 || :
-        fi
-        docker container rm "$runner" >/dev/null 2>&1 || :
-    fi
-    exit "$result"
-}
-
-trap cleanup_runner EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# The runner is detached so the Docker CLI cannot interrupt it while relaying logs.
-pilot_compose --profile crawler run --detach --no-deps --name "$runner" crawler "$@" >/dev/null
+# Track the attempted name before starting because the CLI can lose a successful reply.
+runner_started=1
+if [[ "$quorum" == 1 ]]; then
+    bounded 35 bash -c '
+        . ./transport
+        pilot_compose --profile crawler run --detach --no-deps --pull never --name "$1" \
+            --entrypoint python3 -v "$2:/run/pilot-permit:ro" \
+            crawler /run/pilot-permit/watchdog.py "${@:3}"
+    ' pilot-crawler "$runner" "$transfer" "$@" >/dev/null
+else
+    pilot_compose --profile crawler run --detach --no-deps --name "$runner" crawler "$@" >/dev/null
+fi
+next_renewal=$((SECONDS + 15))
 while true; do
-    state=$(docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$runner")
+    state=$(bounded 10 docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$runner")
     read -r status result <<< "$state"
     case "$status" in
         created|running|restarting)
-            if ! pilot_start_allowed; then
+            if [[ "$quorum" == 1 ]]; then
+                if ((SECONDS >= next_renewal)); then
+                    coordinate_with_permit renew 15 || exit 75
+                    next_renewal=$((SECONDS + 15))
+                fi
+            elif ! pilot_start_allowed; then
                 echo 'Cyberclawer lost its pilot authorization.' >&2
                 exit 75
             fi
@@ -53,6 +236,12 @@ while true; do
     esac
 done
 
-docker container logs "$runner" || :
+bounded 15 docker container logs "$runner" || :
+if [[ "$quorum" == 1 && "$result" == 0 ]]; then
+    coordinate renew 15
+    tar --one-file-system -C "$PILOT_HOME/state/crawler" -czf "$transfer/crawler.tar.gz" .
+    check_archive
+    coordinate save 300
+fi
 printf 'Cyberclawer finished with exit status %s.\n' "$result"
 exit "$result"

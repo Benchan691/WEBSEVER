@@ -1,0 +1,9 @@
+[Unit]
+Description=Testnews MongoDB TLS from the remote Tailscale voter
+
+[Socket]
+ListenStream=@TAIL_IP@:27117
+FreeBind=yes
+
+[Install]
+WantedBy=sockets.target
