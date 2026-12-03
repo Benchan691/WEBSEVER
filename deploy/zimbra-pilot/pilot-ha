@@ -473,7 +473,7 @@ class Controller:
             self.alert(state, "Planned handback to the primary complete.")
             self.advance(state, "stable")
 
-    def primary_tick(self, state, peer, healthy, mode, threshold):
+    def primary_tick(self, state, peer, local, healthy, mode, threshold):
         if peer and peer.get("maintenance") is True:
             state["https_failures"] = state["mongo_failures"] = state["peer_failures"] = 0
             return
@@ -486,7 +486,7 @@ class Controller:
             self.alert(state, "Primary MongoDB write quorum is unavailable.")
         if (peer and peer.get("db_reachable") is False
                 and state["mongo_failures"] >= threshold and mode == "automatic"):
-            return self.attempt(state, peer, self.host.local_health(), mode)
+            return self.attempt(state, peer, local, mode)
         if healthy:
             if was_down or state.get("restart_attempted"):
                 self.alert(state, "Primary HTTPS recovered.")
@@ -504,7 +504,7 @@ class Controller:
             return
         if peer and peer.get("docker") is True and peer.get("connector") is False:
             self.alert(state, "Primary Testnews Tailscale connector is unavailable.")
-            return self.attempt(state, peer, self.host.local_health(), mode)
+            return self.attempt(state, peer, local, mode)
         if writable and not state.get("restart_attempted"):
             state["restart_attempted"] = True
             self.save(state)
@@ -519,7 +519,7 @@ class Controller:
             except Unavailable:
                 self.alert(state, "The single primary web restart could not be confirmed.")
             return
-        self.attempt(state, peer, self.host.local_health(), mode)
+        self.attempt(state, peer, local, mode)
 
     def tick(self):
         with self.lock("ha-transition", nonblocking=True):
@@ -548,21 +548,16 @@ class Controller:
                     if local.get("writable") is not True or not self.host.https_ready("standby"):
                         self.alert(state, "Active standby health degraded. Automatic failback is disabled.")
                 else:
-                    with ThreadPoolExecutor(max_workers=2) as probes:
+                    with ThreadPoolExecutor(max_workers=3) as probes:
                         peer_probe = probes.submit(self.host.peer_health)
                         web_probe = probes.submit(self.host.https_ready, "primary")
+                        local_probe = probes.submit(self.host.local_health)
                         peer = peer_probe.result()
                         healthy = web_probe.result()
-                    # The primary's lease-health response reports service health, not
-                    # replica state. Read replication from the standby's local MongoDB
-                    # health so Operations does not show "Unknown" while the copy is
-                    # current (or hide an unavailable local replica).
-                    local = self.host.local_health()
-                    state["replication"] = local.get("replication") or (
-                        peer.get("replication", "Unknown") if peer else "Primary unreachable"
-                    )
+                        local = local_probe.result()
+                    state["replication"] = local.get("replication", "Standby MongoDB unavailable")
                     if not state.get("maintenance"):
-                        self.primary_tick(state, peer, healthy, settings["mode"], settings["failure_threshold"])
+                        self.primary_tick(state, peer, local, healthy, settings["mode"], settings["failure_threshold"])
             except (Unavailable, KeyError, ValueError, OSError) as error:
                 self.alert(state, str(error) if isinstance(error, Unavailable)
                            else "Pilot operation could not be verified. Check standby configuration and logs.")

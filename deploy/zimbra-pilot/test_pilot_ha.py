@@ -91,6 +91,17 @@ class FailoverTests(unittest.TestCase):
         self.assertEqual(self.peer.calls, [])
         self.assertIn("HTTPS failed", self.controller.status()["alerts"][-1]["message"])
 
+    def test_replication_status_uses_the_standby_mongo_probe(self):
+        del self.peer.primary["replication"]
+        self.peer.primary_https = True
+        self.peer.local["replication"] = "standby-current"
+        self.run_checks(1)
+        self.assertEqual(self.controller.status()["replication"], "standby-current")
+
+        self.peer.local = {}
+        self.run_checks(1)
+        self.assertEqual(self.controller.status()["replication"], "Standby MongoDB unavailable")
+
     def test_failed_restart_fences_before_copied_data_and_route(self):
         self.arm()
         self.run_checks(3)
