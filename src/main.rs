@@ -358,6 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = subscriptions::ensure_zimbra_subscriptions(&state).await {
         tracing::warn!(%error, "Unable to backfill Zimbra subscriptions");
     }
+    reports::start_worker(state.clone());
     if env::var("RUST_SCHEDULER_ENABLED")
         .ok()
         .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -368,11 +369,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!("Rust server listening on {address}");
     let app = Router::new()
+        .route("/readyz", axum::routing::get(pilot_readiness))
         .nest_service("/static", ServeDir::new(root.join("static")))
         .fallback(any(dispatch))
         .with_state(state);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn pilot_readiness(State(state): State<AppState>) -> StatusCode {
+    if !env::var("PILOT_REPLICA_READINESS").is_ok_and(|value| value == "1") {
+        return StatusCode::NOT_FOUND;
+    }
+    // A ping can succeed on an isolated former primary. A linearizable read
+    // against one uniquely identified record requires a live writable majority.
+    let probe = state.web.run_command(mongodb::bson::doc! {
+        "find": "__pilot_ha",
+        "filter": {"_id": "readiness"},
+        "limit": 1,
+        "singleBatch": true,
+        "readConcern": {"level": "linearizable"},
+        "maxTimeMS": 1500,
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 #[cfg(test)]

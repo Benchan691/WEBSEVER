@@ -92,18 +92,24 @@ pub(crate) fn document_source(document: &Document) -> String {
         .to_owned()
 }
 pub async fn resolve(state: &AppState, _source_name: &str, id: &str) -> Option<Document> {
+    resolve_result(state, id).await.ok().flatten()
+}
+
+pub(crate) async fn resolve_result(
+    state: &AppState,
+    id: &str,
+) -> mongodb::error::Result<Option<Document>> {
     if id.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let collection = state.cfg.vulnerabilities_collection.as_str();
-    if let Ok(Some(document)) = db::find_one(&state.vuln, collection, doc! {"_id": id}).await {
-        return Some(document);
+    if let Some(document) = db::find_one(&state.vuln, collection, doc! {"_id": id}).await? {
+        return Ok(Some(document));
     }
-    let object_id = db::object_id(id)?;
-    db::find_one(&state.vuln, collection, doc! {"_id": object_id})
-        .await
-        .ok()
-        .flatten()
+    let Some(object_id) = db::object_id(id) else {
+        return Ok(None);
+    };
+    db::find_one(&state.vuln, collection, doc! {"_id": object_id}).await
 }
 fn regex_clause(field: &str, value: &str) -> Bson {
     let mut result = Document::new();

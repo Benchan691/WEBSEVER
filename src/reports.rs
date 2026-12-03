@@ -8,6 +8,9 @@ use futures::stream;
 use mongodb::bson::{self, Document, doc, oid::ObjectId};
 use serde_json::{Value, json};
 
+mod worker;
+pub(crate) use worker::start_worker;
+
 fn job_public(document: &Document) -> Value {
     let mut job = db::public_id(db::bson_json(document));
     if let Some(obj) = job.as_object_mut() {
@@ -20,6 +23,10 @@ fn job_public(document: &Document) -> Value {
             "html_updated_at",
             "pipeline_logs",
             "company_ai_conversation_id",
+            "durable_queue",
+            "worker_ready",
+            "worker_claim",
+            "worker_lease_until",
         ] {
             obj.remove(name);
         }
@@ -213,30 +220,92 @@ fn template_report(records: &[Value]) -> Value {
     }
     json!({"title":"Cybersecurity Report","executive_summary":summary,"highlights":highlights,"trends":[format!("Severity or status coverage: {with_severity} of {n} records."),format!("Affected product or system coverage: {with_affected} of {n} records."),format!("Remediation guidance coverage: {with_recommendation} of {n} records."),format!("Reference coverage: {with_reference} of {n} records.")],"recommendations":recommendations,"template_mode":true})
 }
-async fn update(state: &AppState, id: ObjectId, values: Document) {
-    let _ = db::collection(&state.web, "report_jobs")
-        .update_one(
-            doc! {"_id":id,"status":{"$ne":"cancelled"}},
-            doc! {"$set":values},
-        )
-        .await;
+struct JobRun<'a> {
+    state: &'a AppState,
+    id: ObjectId,
+    claim: Option<worker::Claim>,
 }
-async fn log(state: &AppState, id: ObjectId, message: &str) {
-    let _ = db::collection(&state.web, "report_jobs")
-        .update_one(
-            doc! {"_id":id},
-            doc! {"$push":{"pipeline_logs":{"timestamp":bson::DateTime::now(),"message":message}}},
+
+impl JobRun<'_> {
+    fn filter(&self) -> Document {
+        self.claim.map_or_else(
+            || doc! {"_id": self.id, "status":{"$ne":"cancelled"}, "durable_queue":{"$ne":true}},
+            worker::Claim::filter,
         )
-        .await;
+    }
+
+    async fn write(&self, update: Document) -> bool {
+        let jobs = db::collection(&self.state.web, "report_jobs");
+        let operation = jobs.update_one(self.filter(), update);
+        let result = if self.claim.is_some() {
+            operation.write_concern(worker::write_concern()).await
+        } else {
+            operation.await
+        };
+        result.is_ok_and(|result| result.matched_count == 1)
+    }
+
+    async fn progress(&self, fields: Document) -> bool {
+        self.write(doc! {"$set": fields}).await
+    }
+
+    async fn finish(&self, mut fields: Document, message: Option<&str>) -> bool {
+        let now = bson::DateTime::now();
+        fields.insert("updated_at", now);
+        let mut update = doc! {"$set": fields};
+        if let Some(message) = message {
+            update.insert(
+                "$push",
+                doc! {"pipeline_logs": {"timestamp": now, "message": message}},
+            );
+        }
+        if self.claim.is_some() {
+            update.insert(
+                "$unset",
+                doc! {"worker_claim": "", "worker_lease_until": ""},
+            );
+        }
+        self.write(update).await
+    }
+
+    async fn fail(&self, error: &str) {
+        self.finish(doc! {"status":"failed", "error": error}, None)
+            .await;
+    }
 }
+
 pub(crate) async fn run(state: AppState, id: ObjectId) {
     let jobs = db::collection(&state.web, "report_jobs");
-    let Some(job) = jobs.find_one(doc! {"_id":id}).await.ok().flatten() else {
+    let Some(job) = jobs
+        .find_one(doc! {"_id": id, "durable_queue":{"$ne":true}})
+        .await
+        .ok()
+        .flatten()
+    else {
         return;
     };
-    let mode = db::string(&job, "generation_mode");
+    execute(&state, job, None).await;
+}
+
+async fn execute(state: &AppState, document: Document, claim: Option<worker::Claim>) {
+    let Ok(id) = document.get_object_id("_id") else {
+        return;
+    };
+    let run = JobRun { state, id, claim };
+    if document.get_str("job_type") == Ok("translation") {
+        let language = db::string(&document, "report_language");
+        if let Ok(source) = document.get_object_id("translated_from_job_id") {
+            translate(&run, source, &language).await;
+        } else {
+            run.fail("Original report was not identified.").await;
+        }
+        return;
+    }
+    let mode = db::string(&document, "generation_mode");
     let now = bson::DateTime::now();
-    update(&state,id,doc!{"status":"running","started_at":now,"updated_at":now,"progress_label":"Loading sources"}).await;
+    if !run.progress(doc! {"status":"running","started_at":now,"updated_at":now,"progress_label":"Loading sources"}).await {
+        return;
+    }
     let mut inputs = match db::find_sorted(
         &state.web,
         "report_job_inputs",
@@ -248,76 +317,76 @@ pub(crate) async fn run(state: AppState, id: ObjectId) {
     {
         Ok(v) => v,
         Err(e) => {
-            update(&state, id, doc! {"status":"failed","error":e.to_string()}).await;
+            if claim.is_none() {
+                run.fail(&e.to_string()).await;
+            }
             return;
         }
     };
+    if claim.is_some() && document.get_i64("source_count").ok() != Some(inputs.len() as i64) {
+        run.fail("Report source list is incomplete. Submit the report again.")
+            .await;
+        return;
+    }
     let mut records = Vec::new();
     let total = inputs.len();
     for (position, item) in inputs.drain(..).enumerate() {
-        if jobs
-            .find_one(doc! {"_id":id,"status":"cancelled"})
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return;
-        }
         let record = if let Ok(details) = item.get_document("details") {
             let mut v = db::news_json(&item);
             v["details"] = db::bson_json(details);
             v
         } else {
-            let source = db::string(&item, "source_collection");
             let selection_id = db::string(&item, "selection_id");
-            match reviews::resolve(&state, &source, &selection_id).await {
-                Some(v) => db::news_json(&v),
-                None => {
-                    update(&state,id,doc!{"status":"failed","error":format!("Selected vulnerability not found: {selection_id}")}).await;
+            match reviews::resolve_result(state, &selection_id).await {
+                Ok(Some(v)) => db::news_json(&v),
+                Ok(None) => {
+                    run.fail(&format!("Selected vulnerability not found: {selection_id}"))
+                        .await;
+                    return;
+                }
+                Err(error) => {
+                    if claim.is_none() {
+                        run.fail(&error.to_string()).await;
+                    }
                     return;
                 }
             }
         };
         if !record["details"].is_object() {
-            update(
-                &state,
-                id,
-                doc! {"status":"failed","error":"Selected vulnerability has no details object."},
-            )
-            .await;
+            run.fail("Selected vulnerability has no details object.")
+                .await;
             return;
         }
         records.push(record);
-        update(&state,id,doc!{"processed_count":(position+1) as i64,"current_position":(position+1) as i64,"progress_current":(position+1) as i64,"progress_percent":((position+1)*80/total.max(1)) as i64,"updated_at":bson::DateTime::now()}).await;
+        if !run.progress(doc! {"processed_count":(position+1) as i64,"current_position":(position+1) as i64,"progress_current":(position+1) as i64,"progress_percent":((position+1)*80/total.max(1)) as i64,"updated_at":bson::DateTime::now()}).await {
+            return;
+        }
     }
     let report = if mode == "template" {
         template_report(&records)
     } else {
-        match enriched_report(&state, &records, &db::string(&job, "search_prompt")).await {
+        match enriched_report(state, &records, &db::string(&document, "search_prompt")).await {
             Ok(v) => v,
             Err(e) => {
-                update(&state,id,doc!{"status":"failed","error":&e,"status_message":&e,"updated_at":bson::DateTime::now()}).await;
-                log(&state, id, &e).await;
+                run.finish(
+                    doc! {"status":"failed","error":&e,"status_message":&e},
+                    Some(&e),
+                )
+                .await;
                 return;
             }
         }
     };
-    if jobs
-        .find_one(doc! {"_id":id,"status":"cancelled"})
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return;
-    }
     let now = bson::DateTime::now();
-    update(&state,id,doc!{"status":"completed","report":db::json_doc(&report).unwrap_or_default(),"progress_percent":100,"progress_current":total as i64,"progress_total":total as i64,"progress_label":"Completed","completed_at":now,"updated_at":now}).await;
-    log(&state, id, "Report completed.").await;
-    let _ = db::collection(&state.web, "report_job_inputs")
-        .delete_many(doc! {"job_id":id})
-        .await;
+    let Ok(report) = db::json_doc(&report) else {
+        run.fail("Unable to encode the generated report.").await;
+        return;
+    };
+    if run.finish(doc! {"status":"completed","report":report,"progress_percent":100,"progress_current":total as i64,"progress_total":total as i64,"progress_label":"Completed","completed_at":now}, Some("Report completed.")).await {
+        let _ = db::collection(&state.web, "report_job_inputs")
+            .delete_many(doc! {"job_id":id})
+            .await;
+    }
 }
 
 fn parse_json_content(content: &str) -> Result<Value, String> {
@@ -455,26 +524,29 @@ async fn enriched_report(
         json!({"title":"Enriched Weekly Cybersecurity Report","executive_summary":{"key_findings":[format!("Reviewed {} CVE candidate(s): {ids}.",cards.len())]},"vulnerability_detail_table":{"rows":cards}}),
     )
 }
-async fn translate(
-    state: AppState,
-    translation_id: ObjectId,
-    source_id: ObjectId,
-    language: String,
-) {
-    let jobs = db::collection(&state.web, "report_jobs");
-    let Some(source) = jobs.find_one(doc! {"_id":source_id}).await.ok().flatten() else {
-        return;
+async fn translate(run: &JobRun<'_>, source_id: ObjectId, language: &str) {
+    let jobs = db::collection(&run.state.web, "report_jobs");
+    let source = match jobs
+        .find_one(doc! {"_id":source_id, "status":"completed"})
+        .await
+    {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            run.fail("Original completed report was not found.").await;
+            return;
+        }
+        Err(_) => return,
     };
     let report = source
         .get_document("report")
         .map(db::bson_json)
         .unwrap_or(json!({}));
-    update(
-        &state,
-        translation_id,
-        doc! {"status":"running","started_at":bson::DateTime::now()},
-    )
-    .await;
+    if !run
+        .progress(doc! {"status":"running","started_at":bson::DateTime::now()})
+        .await
+    {
+        return;
+    }
     let target = if language == "zh" {
         "Traditional Chinese"
     } else {
@@ -483,18 +555,16 @@ async fn translate(
     let prompt = format!(
         "Translate all human-readable strings in this JSON report into {target}. Preserve keys, URLs, CVE identifiers, and structure exactly. Return valid JSON only. Report: {report}"
     );
-    match llama(&state, &prompt).await {
+    match llama(run.state, &prompt).await {
         Ok(translated) => {
-            update(&state,translation_id,doc!{"status":"completed","report":db::json_doc(&translated).unwrap_or_default(),"progress_percent":100,"completed_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await;
-            log(&state, translation_id, "Translation completed.").await;
+            let Ok(report) = db::json_doc(&translated) else {
+                run.fail("Unable to encode the translated report.").await;
+                return;
+            };
+            run.finish(doc! {"status":"completed","report":report,"progress_percent":100,"completed_at":bson::DateTime::now()}, Some("Translation completed.")).await;
         }
         Err(error) => {
-            update(
-                &state,
-                translation_id,
-                doc! {"status":"failed","error":error,"updated_at":bson::DateTime::now()},
-            )
-            .await;
+            run.fail(&error).await;
         }
     }
 }
@@ -695,49 +765,91 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "At least one vulnerability record is required.",
             ));
         }
+        let durable = worker::enabled();
+        let id = ObjectId::new();
+        let input_documents = inputs
+            .iter()
+            .enumerate()
+            .map(|(position, value)| {
+                let mut doc = db::json_doc(value)?;
+                doc.insert("job_id", id);
+                doc.insert("position", position as i64);
+                Ok(doc)
+            })
+            .collect::<Result<Vec<_>, String>>();
+        let Ok(input_documents) = input_documents else {
+            return Some(view::error(
+                StatusCode::BAD_REQUEST,
+                "Unable to encode report inputs.",
+            ));
+        };
         let now = bson::DateTime::now();
         let count = inputs.len() as i64;
-        let mut document = doc! {"generation_mode":mode,"effective_generation_mode":mode,"report_language":"en","effective_report_language":"en","search_prompt":first_text(&data,&["search_prompt"]),"input_source":source,"source_count":count,"processed_count":0,"current_position":0,"item_fallback_count":0,"status":if mode=="template"{"running"}else{"queued"},"created_at":now,"updated_at":now,"provider":if mode=="template"{"Fixed Template"}else{"Search API + llama-server"},"model":if mode=="template"{"Fixed Template"}else{"Enriched Weekly"},"progress_percent":0,"progress_current":0,"progress_total":count,"progress_label":"Queued","pipeline_logs":[]};
+        let status = if !durable && mode == "template" {
+            "running"
+        } else {
+            "queued"
+        };
+        let mut document = doc! {"_id":id,"generation_mode":mode,"effective_generation_mode":mode,"report_language":"en","effective_report_language":"en","search_prompt":first_text(&data,&["search_prompt"]),"input_source":source,"source_count":count,"processed_count":0,"current_position":0,"item_fallback_count":0,"status":status,"created_at":now,"updated_at":now,"provider":if mode=="template"{"Fixed Template"}else{"Search API + llama-server"},"model":if mode=="template"{"Fixed Template"}else{"Enriched Weekly"},"progress_percent":0,"progress_current":0,"progress_total":count,"progress_label":"Queued","pipeline_logs":[]};
         if let Some(owner) = ctx.user_id() {
             document.insert("managed_by_user_id", owner);
         }
-        let inserted = match db::collection(&state.web, "report_jobs")
-            .insert_one(document)
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => {
-                return Some(view::error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unable to create report job.",
-                ));
-            }
+        if durable {
+            document.insert("durable_queue", true);
+            document.insert("worker_ready", false);
+        }
+        let jobs = db::collection(&state.web, "report_jobs");
+        let insert = jobs.insert_one(document);
+        let inserted = if durable {
+            insert.write_concern(worker::write_concern()).await
+        } else {
+            insert.await
         };
-        let id = inserted.inserted_id.as_object_id().unwrap();
-        let input_documents: Vec<Document> = inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(position, value)| {
-                let mut doc = db::json_doc(value).ok()?;
-                doc.insert("job_id", id);
-                doc.insert("position", position as i64);
-                Some(doc)
-            })
-            .collect();
-        if db::collection(&state.web, "report_job_inputs")
-            .insert_many(input_documents)
-            .await
-            .is_err()
-        {
+        if inserted.is_err() {
             return Some(view::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Unable to create report job.",
             ));
         }
-        tokio::spawn(run(state.clone(), id));
+        let input_collection = db::collection(&state.web, "report_job_inputs");
+        let insert = input_collection.insert_many(input_documents);
+        let inputs_saved = if durable {
+            insert.write_concern(worker::write_concern()).await
+        } else {
+            insert.await
+        };
+        if inputs_saved.is_err() {
+            if durable {
+                let _ = jobs.update_one(
+                    doc! {"_id":id,"status":"queued","worker_ready":false},
+                    doc! {"$set":{"status":"failed","updated_at":bson::DateTime::now(),"error":"Unable to save report inputs. Submit the report again."}},
+                ).write_concern(worker::write_concern()).await;
+            }
+            return Some(view::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Unable to save report inputs.",
+            ));
+        }
+        if durable {
+            let published = jobs
+                .update_one(
+                    doc! {"_id":id,"status":"queued","worker_ready":false},
+                    doc! {"$set":{"worker_ready":true,"updated_at":bson::DateTime::now()}},
+                )
+                .write_concern(worker::write_concern())
+                .await;
+            if !published.is_ok_and(|update| update.matched_count == 1) {
+                return Some(view::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to queue report job.",
+                ));
+            }
+        } else {
+            tokio::spawn(run(state.clone(), id));
+        }
         return Some(view::json_response(
             StatusCode::ACCEPTED,
-            json!({"id":id.to_hex(),"status":if mode=="template"{"running"}else{"queued"}}),
+            json!({"id":id.to_hex(),"status":status}),
         ));
     }
     for (path, collection) in [
@@ -792,14 +904,18 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             ));
         }
         if action == "cancel" && ctx.method == Method::POST {
-            let changed = db::collection(&state.web, "report_jobs")
-                .update_one(
-                    doc! {"_id":oid,"status":{"$in":["queued","running"]}},
-                    doc! {"$set":{"status":"cancelled","updated_at":bson::DateTime::now()}},
-                )
-                .await
-                .ok()
-                .is_some_and(|v| v.matched_count > 0);
+            let jobs = db::collection(&state.web, "report_jobs");
+            let cancel = jobs.update_one(
+                doc! {"_id":oid,"status":{"$in":["queued","running"]}},
+                doc! {"$set":{"status":"cancelled","updated_at":bson::DateTime::now()},
+                "$unset":{"worker_claim":"","worker_lease_until":""}},
+            );
+            let cancelled = if document.get_bool("durable_queue") == Ok(true) {
+                cancel.write_concern(worker::write_concern()).await
+            } else {
+                cancel.await
+            };
+            let changed = cancelled.is_ok_and(|value| value.matched_count == 1);
             return Some(if changed {
                 view::json_response(StatusCode::OK, json!({"id":id,"status":"cancelled"}))
             } else {
@@ -831,10 +947,19 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             if let Ok(owner) = document.get_object_id("managed_by_user_id") {
                 translation.insert("managed_by_user_id", owner);
             }
-            let inserted = match db::collection(&state.web, "report_jobs")
-                .insert_one(translation)
-                .await
-            {
+            let durable = worker::enabled();
+            if durable {
+                translation.insert("durable_queue", true);
+                translation.insert("worker_ready", true);
+            }
+            let jobs = db::collection(&state.web, "report_jobs");
+            let insert = jobs.insert_one(translation);
+            let inserted = if durable {
+                insert.write_concern(worker::write_concern()).await
+            } else {
+                insert.await
+            };
+            let inserted = match inserted {
                 Ok(v) => v,
                 Err(_) => {
                     return Some(view::error(
@@ -844,12 +969,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 }
             };
             let translation_id = inserted.inserted_id.as_object_id().unwrap();
-            tokio::spawn(translate(
-                state.clone(),
-                translation_id,
-                oid,
-                language.clone(),
-            ));
+            if !durable {
+                tokio::spawn(run(state.clone(), translation_id));
+            }
             return Some(view::json_response(
                 StatusCode::ACCEPTED,
                 json!({"id":translation_id.to_hex(),"source_id":id,"language":language,"status":"queued"}),
