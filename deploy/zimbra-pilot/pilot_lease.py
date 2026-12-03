@@ -1,6 +1,6 @@
 """Short-lived permission for the Testnews primary's pilot services."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -110,10 +110,10 @@ def ingress_ready(expected_node):
 def connector_ready(home, config):
     command = [
         "bash", "-c",
-        '. ./transport; '
-        'pilot_compose --profile https exec -T tailscale tailscale status --json && '
-        'printf "\\n--PILOT-TAILSCALE-SERVE--\\n" && '
-        'pilot_compose --profile https exec -T tailscale tailscale serve status --json',
+        '. ./transport; pilot_compose --profile https exec -T tailscale sh -c '
+        "'tailscale status --json && "
+        "printf \"\\n--PILOT-TAILSCALE-SERVE--\\n\" && "
+        "tailscale serve status --json'",
     ]
     try:
         result = subprocess.run(
@@ -145,19 +145,37 @@ def primary_status(home, config):
         return {
             "protocol": 1, "docker": False, "db_reachable": False,
             "writable": False, "maintenance": False,
-            "web": False, "connector": False, "renewable": False,
+            "web": False, "connector": False, "renewable": False, "health_busy": False,
         }
-    with ThreadPoolExecutor(max_workers=3) as probes:
-        mongo_probe = probes.submit(mongo_status, home)
-        web_probe = probes.submit(ingress_ready, config.get("expected_node", ""))
-        connector_probe = probes.submit(connector_ready, home, config)
-        mongo = mongo_probe.result()
-        web = web_probe.result()
-        connector = connector_probe.result()
+    lock_path = home / "state/primary-health-probe.lock"
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open("a") as lock_file:
+        os.fchmod(lock_file.fileno(), 0o600)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return {
+                        "protocol": 1, "docker": True, "db_reachable": False,
+                        "writable": False, "maintenance": False,
+                        "web": False, "connector": False, "renewable": False,
+                        "health_busy": True,
+                    }
+                time.sleep(0.05)
+        try:
+            mongo = mongo_status(home)
+            web = ingress_ready(config.get("expected_node", ""))
+            connector = connector_ready(home, config)
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
     return {
         "protocol": 1, "docker": True, **mongo,
         "web": web, "connector": connector,
         "renewable": mongo["writable"] and connector,
+        "health_busy": False,
     }
 
 

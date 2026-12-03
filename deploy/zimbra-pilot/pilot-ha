@@ -128,8 +128,10 @@ class Host:
     def peer_health(self):
         try:
             result = json.loads(self.peer("ha-health", timeout=10))
+            if result.get("health_busy") is True:
+                return {"protocol": 1, "health_known": False}
             required = ("docker", "db_reachable", "writable", "maintenance",
-                        "web", "connector", "renewable")
+                        "web", "connector", "renewable", "health_busy")
             if (result.get("protocol") == 1
                     and all(type(result.get(key)) is bool for key in required)):
                 return result

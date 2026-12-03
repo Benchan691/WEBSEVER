@@ -73,6 +73,24 @@ class LeaseTests(unittest.TestCase):
             }))
         opener.assert_not_called()
 
+    def test_simultaneous_health_probes_are_serialized_without_reporting_failure(self):
+        lock_calls = []
+
+        def busy_lock(*_args):
+            lock_calls.append(True)
+            raise BlockingIOError
+
+        with patch.object(pilot_lease, "docker_available", return_value=True), \
+             patch.object(pilot_lease.fcntl, "flock", side_effect=busy_lock), \
+             patch.object(pilot_lease.time, "monotonic", side_effect=(1, 2, 3)), \
+             patch.object(pilot_lease.time, "sleep"), \
+             patch.object(pilot_lease, "mongo_status") as mongo:
+            status = pilot_lease.primary_status(self.home, {})
+        self.assertTrue(status["health_busy"])
+        self.assertFalse(status["renewable"])
+        mongo.assert_not_called()
+        self.assertEqual(len(lock_calls), 2)
+
     def test_inaccessible_authority_denies_renewal(self):
         with patch.object(pilot_lease, "eligible", return_value=True), \
              patch.object(pilot_lease, "primary_status", return_value={"renewable": True}):

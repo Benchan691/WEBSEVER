@@ -17,6 +17,7 @@ class SimulatedHost:
     def __init__(self):
         self.primary = {"protocol": 1, "db_reachable": True, "writable": True, "web": False,
                         "docker": True, "connector": True, "renewable": True,
+                        "health_busy": False,
                         "replication": "Both copies current", "maintenance": False}
         self.primary_https = False
         self.local = {"recoverable": True, "writable": False, "replication": "Local secondary"}
