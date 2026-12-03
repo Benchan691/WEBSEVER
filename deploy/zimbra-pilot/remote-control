@@ -56,10 +56,7 @@ ingress_ready() {
 
 case "${SSH_ORIGINAL_COMMAND:-}" in
     ha-health)
-        mongo=$(./pilot-mongo health)
-        web=false
-        if ingress_ready 2>/dev/null; then web=true; fi
-        python3 -c 'import json,sys; print(json.dumps({**json.loads(sys.argv[1]), "protocol": 1, "web": sys.argv[2] == "true"}))' "$mongo" "$web"
+        exec python3 ./pilot_lease.py health
         ;;
     ha-ping)
         printf '%s\n' pilot-ha-v1

@@ -16,6 +16,7 @@ loader.exec_module(ha)
 class SimulatedHost:
     def __init__(self):
         self.primary = {"protocol": 1, "db_reachable": True, "writable": True, "web": False,
+                        "docker": True, "connector": True, "renewable": True,
                         "replication": "Both copies current", "maintenance": False}
         self.primary_https = False
         self.local = {"recoverable": True, "writable": False, "replication": "Local secondary"}
@@ -145,6 +146,33 @@ class FailoverTests(unittest.TestCase):
         self.assertNotIn("ha-fence", self.peer.calls)
         self.assertEqual(self.controller.status()["active_host"], "standby")
         self.assertFalse(self.controller.grant_primary_lease())
+
+    def test_reachable_host_with_docker_stopped_waits_for_lease_then_fences_replication(self):
+        self.arm()
+        self.assertTrue(self.controller.grant_primary_lease())
+        self.peer.primary.update(
+            docker=False, db_reachable=False, writable=False,
+            web=False, connector=False, renewable=False,
+        )
+        self.run_checks(3)
+        self.assertEqual(self.controller.state()["phase"], "isolating")
+        self.assertEqual(self.controller.status()["isolation"], "Waiting for primary lease to expire")
+        self.assertNotIn("ha-fence", self.peer.calls)
+        self.assertNotIn("recover", self.peer.calls)
+        self.assertFalse(self.controller.grant_primary_lease())
+        self.current += ha.ISOLATION_SECONDS * ha.NANOSECONDS
+        self.run_checks(1)
+        self.assertIn("replication:close", self.peer.calls)
+        self.assertNotIn("ha-fence", self.peer.calls)
+        self.assertEqual(self.controller.status()["active_host"], "standby")
+
+    def test_running_docker_with_connector_down_is_not_treated_as_healthy_route(self):
+        self.arm()
+        self.peer.primary.update(web=True, connector=False, renewable=False)
+        self.run_checks(3)
+        self.assertNotIn("restart-web", self.peer.calls)
+        self.assertIn("ha-fence", self.peer.calls)
+        self.assertEqual(self.controller.status()["active_host"], "standby")
 
     def test_standby_reboot_still_waits_out_any_previous_grant(self):
         self.assertTrue(self.controller.grant_primary_lease())

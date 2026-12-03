@@ -128,13 +128,16 @@ class Host:
     def peer_health(self):
         try:
             result = json.loads(self.peer("ha-health", timeout=10))
-            if result.get("protocol") == 1:
+            required = ("docker", "db_reachable", "writable", "maintenance",
+                        "web", "connector", "renewable")
+            if (result.get("protocol") == 1
+                    and all(type(result.get(key)) is bool for key in required)):
                 return result
         except (Unavailable, ValueError, AttributeError):
             pass
         try:
             if self.peer("ha-ping", timeout=4) == "pilot-ha-v1":
-                return {"protocol": 1}
+                return {"protocol": 1, "health_known": False}
         except Unavailable:
             pass
         return None
@@ -393,10 +396,15 @@ class Controller:
             state["isolation"] = "Primary lease renewal suspended"
             self.advance(state, "isolating")
         if state["phase"] == "isolating":
-            if peer is not None:
-                if self.host.peer("ha-fence", timeout=50) != "fenced":
-                    raise Unavailable("The primary did not confirm that the pilot was stopped.")
-                proof = "Primary pilot stopped"
+            if peer is not None and peer.get("docker") is True:
+                try:
+                    if self.host.peer("ha-fence", timeout=50) != "fenced":
+                        raise Unavailable("The primary did not confirm that the pilot was stopped.")
+                    proof = "Primary pilot stopped"
+                except Unavailable:
+                    if not self.primary_lease_expired():
+                        raise
+                    proof = "Primary lease expired after the pilot stop could not be confirmed"
             elif self.primary_lease_expired():
                 proof = "Primary lease expired"
             else:
@@ -488,9 +496,13 @@ class Controller:
             return
         if peer is None and state["peer_failures"] < threshold:
             return
-        if peer and peer.get("web") is True:
+        if (peer and peer.get("docker") is True and peer.get("web") is True
+                and peer.get("connector") is True):
             self.alert(state, "Primary web is ready locally. Check private HTTPS routing.")
             return
+        if peer and peer.get("docker") is True and peer.get("connector") is False:
+            self.alert(state, "Primary Testnews Tailscale connector is unavailable.")
+            return self.attempt(state, peer, self.host.local_health(), mode)
         if writable and not state.get("restart_attempted"):
             state["restart_attempted"] = True
             self.save(state)

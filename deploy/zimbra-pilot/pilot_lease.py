@@ -8,7 +8,6 @@ import ssl
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -66,13 +65,111 @@ def eligible(home):
         return False
 
 
+def docker_available():
+    for unit in ("snap.docker.dockerd.service", "docker.service"):
+        try:
+            result = subprocess.run(
+                ["systemctl", "is-active", "--quiet", unit], check=False,
+                stdin=subprocess.DEVNULL, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def mongo_status(home):
+    try:
+        result = subprocess.run(
+            [str(home / "pilot-mongo"), "health"], cwd=home, text=True,
+            capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=5,
+        )
+        health = json.loads(result.stdout)
+        return {
+            "db_reachable": health.get("db_reachable") is True,
+            "writable": health.get("writable") is True,
+            "maintenance": health.get("maintenance") is True,
+        }
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        return {"db_reachable": False, "writable": False, "maintenance": False}
+
+
+def ingress_ready(expected_node):
+    try:
+        request = urllib.request.Request("http://127.0.0.1:19101/healthz")
+        transport = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect(),
+        )
+        with transport.open(request, timeout=2) as response:
+            return response.status == 200 and response.headers.get("X-Testnews-Node") == expected_node
+    except (OSError, ValueError):
+        return False
+
+
+def connector_ready(home, config):
+    command = [
+        "bash", "-c",
+        '. ./transport; '
+        'pilot_compose --profile https exec -T tailscale tailscale status --json && '
+        'printf "\\n--PILOT-TAILSCALE-SERVE--\\n" && '
+        'pilot_compose --profile https exec -T tailscale tailscale serve status --json',
+    ]
+    try:
+        result = subprocess.run(
+            command, cwd=home, text=True, capture_output=True, check=False,
+            stdin=subprocess.DEVNULL, timeout=6,
+        )
+        if result.returncode != 0:
+            return False
+        status_text, separator, serve_text = result.stdout.partition("--PILOT-TAILSCALE-SERVE--")
+        if not separator:
+            return False
+        status = json.loads(status_text)
+        serve = json.loads(serve_text)
+        hostname = urllib.parse.urlsplit(config["health_url"]).hostname
+        service = serve["Services"][config["service"]]
+        endpoint = service["Web"][hostname + ":443"]["Handlers"]["/"]
+        return (
+            status.get("BackendState") == "Running"
+            and service["TCP"]["443"]["HTTPS"] is True
+            and endpoint["Proxy"] == "http://127.0.0.1:19101"
+        )
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError, KeyError):
+        return False
+
+
+def primary_status(home, config):
+    docker = docker_available()
+    if not docker:
+        return {
+            "protocol": 1, "docker": False, "db_reachable": False,
+            "writable": False, "maintenance": False,
+            "web": False, "connector": False, "renewable": False,
+        }
+    with ThreadPoolExecutor(max_workers=3) as probes:
+        mongo_probe = probes.submit(mongo_status, home)
+        web_probe = probes.submit(ingress_ready, config.get("expected_node", ""))
+        connector_probe = probes.submit(connector_ready, home, config)
+        mongo = mongo_probe.result()
+        web = web_probe.result()
+        connector = connector_probe.result()
+    return {
+        "protocol": 1, "docker": True, **mongo,
+        "web": web, "connector": connector,
+        "renewable": mongo["writable"] and connector,
+    }
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
 
-def renew(config):
+def renew(home, config):
     try:
+        if not eligible(home) or not primary_status(home, config)["renewable"]:
+            return None
         url = urllib.parse.urlsplit(config["url"])
         if (url.scheme != "https" or not url.hostname or url.username is not None
                 or url.path != "/internal/primary-lease" or url.query or url.fragment):
@@ -126,7 +223,7 @@ def daemon(home):
                 if active and grant and boottime() < grant["expires_at"]:
                     atomic_json(LOCAL_LEASE, grant, durable=False)
             if active and renewal is None and current >= next_renewal:
-                renewal = worker.submit(renew, config)
+                renewal = worker.submit(renew, home, config)
                 next_renewal = current + RENEW_SECONDS * NANOSECONDS
             if active and lease_valid():
                 stopped = False
@@ -141,24 +238,26 @@ def daemon(home):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("valid", "renew", "daemon", "stop"))
+    parser.add_argument("command", choices=("valid", "renew", "health", "daemon", "stop"))
     args = parser.parse_args()
     home = Path(__file__).resolve().parent
     if args.command == "valid":
         return 0 if lease_valid() else 1
     if args.command == "renew":
         # Preload a permit during deployment before the service starts watching writers.
-        if not eligible(home):
-            return 1
         try:
             config = json.loads((home / "primary-lease.json").read_text())
-            grant = renew(config)
+            grant = renew(home, config)
             if grant and boottime() < grant["expires_at"]:
                 atomic_json(LOCAL_LEASE, grant, durable=False)
                 return 0
         except (OSError, TypeError, ValueError):
             pass
         return 1
+    if args.command == "health":
+        config = json.loads((home / "primary-lease.json").read_text())
+        print(json.dumps(primary_status(home, config)))
+        return 0
     if args.command == "stop":
         return 0 if stop_writers(home) else 1
     daemon(home)

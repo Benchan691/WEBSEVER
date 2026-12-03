@@ -35,19 +35,48 @@ class LeaseTests(unittest.TestCase):
         token = self.home / "token"
         token.write_text("test-token")
         config = {"url": "https://pilot.example/internal/primary-lease",
-                  "ca_file": "test-ca", "token_file": str(token)}
+                  "ca_file": "test-ca", "token_file": str(token),
+                  "service": "svc:testnews",
+                  "health_url": "https://testnews.example.ts.net/healthz",
+                  "expected_node": "testnews-primary"}
         response = io.BytesIO(json.dumps({"valid_for": 15}).encode())
         response.status = 200
         with patch.object(pilot_lease, "boottime", return_value=123), \
              patch.object(pilot_lease, "boot_id", return_value="boot-a"), \
+             patch.object(pilot_lease, "eligible", return_value=True), \
+             patch.object(pilot_lease, "primary_status", return_value={"renewable": True}), \
              patch.object(pilot_lease.ssl, "create_default_context"), \
              patch.object(pilot_lease.urllib.request, "build_opener") as opener:
             opener.return_value.open.return_value = contextlib.nullcontext(response)
-            grant = pilot_lease.renew(config)
+            grant = pilot_lease.renew(self.home, config)
         self.assertEqual(grant, {"boot_id": "boot-a", "expires_at": 15_000_000_123})
 
+    def test_docker_down_disables_all_primary_health_and_lease_renewal(self):
+        with patch.object(pilot_lease, "docker_available", return_value=False), \
+             patch.object(pilot_lease, "mongo_status") as mongo, \
+             patch.object(pilot_lease, "connector_ready") as connector, \
+             patch.object(pilot_lease, "ingress_ready") as ingress:
+            status = pilot_lease.primary_status(self.home, {})
+        self.assertFalse(status["renewable"])
+        self.assertFalse(status["db_reachable"])
+        self.assertFalse(status["maintenance"])
+        mongo.assert_not_called()
+        connector.assert_not_called()
+        ingress.assert_not_called()
+
+    def test_lease_is_not_renewed_if_the_pilot_connector_is_not_healthy(self):
+        with patch.object(pilot_lease, "eligible", return_value=True), \
+             patch.object(pilot_lease, "primary_status", return_value={"renewable": False}), \
+             patch.object(pilot_lease.urllib.request, "build_opener") as opener:
+            self.assertIsNone(pilot_lease.renew(self.home, {
+                "url": "https://pilot.example/internal/primary-lease",
+            }))
+        opener.assert_not_called()
+
     def test_inaccessible_authority_denies_renewal(self):
-        self.assertIsNone(pilot_lease.renew({"url": "http://pilot.example/internal/primary-lease"}))
+        with patch.object(pilot_lease, "eligible", return_value=True), \
+             patch.object(pilot_lease, "primary_status", return_value={"renewable": True}):
+            self.assertIsNone(pilot_lease.renew(self.home, {"url": "http://pilot.example/internal/primary-lease"}))
 
 
 if __name__ == "__main__":
