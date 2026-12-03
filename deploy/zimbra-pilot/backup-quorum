@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+source ./transport
+
+archive="$PILOT_HOME/backup-quorum-archive.py"
+store="${PILOT_QUORUM_BACKUP_DIR:-$PILOT_HOME/state/quorum-backups}"
+latest=
+work=
+unfinished=
+
+cleanup() {
+    if [[ -n "$unfinished" && -f "$unfinished" ]]; then rm -- "$unfinished"; fi
+    if [[ -n "$work" ]]; then
+        for item in "$work/config.json" "$work/check.js" "$work/before.json"; do
+            if [[ -f "$item" ]]; then rm -- "$item"; fi
+        done
+        rmdir -- "$work"
+    fi
+}
+trap cleanup EXIT
+
+verify() {
+    [[ -f "$1" && ! -L "$1" ]] || { echo 'A regular encrypted backup is required.' >&2; return 1; }
+    age --decrypt -i "$PILOT_BACKUP_IDENTITY" -- "$1" | python3 "$archive" verify
+}
+
+lock_store() {
+    [[ "$store" == /* && ! -L "$store" ]] || { echo 'Use an absolute, private backup directory.' >&2; exit 1; }
+    mkdir -p -- "$store"
+    store="$(realpath -- "$store")"
+    [[ $(stat -c '%a:%u' -- "$store") == "700:$EUID" ]] || {
+        echo 'The backup directory must belong to this account and have mode 0700.' >&2
+        exit 1
+    }
+    exec 7>"$store/.quorum-backup.lock"
+    flock -n 7
+    latest="$store/latest.tar.age"
+}
+
+write_config() {
+    python3 - "$work/config.json" "$PILOT_HOME/mongo-admin.env" "$PILOT_MONGO_SEEDS" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import quote
+
+_, destination, credentials, seeds = sys.argv
+hosts = seeds.lower().split(',')
+label = r'[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?'
+if len(hosts) != 3 or len(set(hosts)) != 3 or not all(re.fullmatch(rf'(?:{label}\.)+{label}:27117', host) for host in hosts):
+    sys.exit('Configure three distinct Testnews MongoDB aliases on port 27117.')
+env = dict(line.split('=', 1) for line in Path(credentials).read_text().splitlines()
+           if '=' in line and not line.lstrip().startswith('#'))
+try:
+    user = quote(env['MONGO_INITDB_ROOT_USERNAME'], safe='')
+    password = quote(env['MONGO_INITDB_ROOT_PASSWORD'], safe='')
+except KeyError:
+    sys.exit('Missing Testnews MongoDB administrator credentials.')
+if not user or not password:
+    sys.exit('Missing Testnews MongoDB administrator credentials.')
+uri = (f'mongodb://{user}:{password}@{",".join(hosts)}/?authSource=admin&replicaSet=testnews'
+       '&readPreference=primary&readConcernLevel=majority&tls=true&tlsCAFile=/run/pilot-mongo/ca.pem'
+       '&serverSelectionTimeoutMS=5000')
+Path(destination).write_text(json.dumps({'uri': uri}) + '\n')
+PY
+
+    cat > "$work/check.js" <<'JS'
+const fs = require('fs');
+const conn = new Mongo(JSON.parse(fs.readFileSync('/run/pilot-backup/config.json')).uri);
+const admin = conn.getDB('admin');
+const before = process.env.PILOT_BACKUP_PHASE === 'before';
+const expected = process.env.PILOT_MONGO_SEEDS.toLowerCase().split(',').sort().join(',');
+function command(query) {
+    const result = admin.runCommand(query);
+    if (!result.ok) throw Error('Unable to establish the Testnews backup boundary');
+    return result;
+}
+function status() {
+    const current = command({replSetGetStatus: 1});
+    if (current.set !== 'testnews' || current.myState !== 1 ||
+        current.members.filter(member => member.health === 1 && [1, 2].includes(member.state)).length < 2) {
+        throw Error('A writable majority of the dedicated Testnews replica is required');
+    }
+    return current;
+}
+function identity(current) {
+    return `${current.members.find(member => member.self).name}/${current.term}`;
+}
+function timestamp(value) {
+    const {t, i} = EJSON.serialize(value).$timestamp;
+    return BigInt(t) * 4294967296n + BigInt(i);
+}
+const configuration = command({replSetGetConfig: 1}).config;
+if (configuration.members.length !== 3 || configuration.members.some(member => member.votes !== 1 || member.arbiterOnly) ||
+    configuration.members.map(member => member.host.toLowerCase()).sort().join(',') !== expected) {
+    throw Error('The configured Testnews MongoDB replica membership could not be verified');
+}
+const names = command({listDatabases: 1, nameOnly: true}).databases.map(database => database.name);
+const required = ['vulnerabilities_zimbra_test', 'web_zimbra_test'];
+if (!required.every(name => names.includes(name)) || names.some(name => !['admin', 'config', 'local', ...required].includes(name))) {
+    throw Error('MongoDB does not contain exactly the dedicated Testnews application databases');
+}
+let current = status();
+if (before) {
+    print(JSON.stringify({identity: identity(current)}));
+} else {
+    const original = JSON.parse(fs.readFileSync('/run/pilot-backup/before.json')).identity;
+    const end = timestamp(current.optimes.appliedOpTime.ts);
+    for (let i = 0; i < 30; i++) {
+        if (identity(current) !== original) throw Error('MongoDB leadership changed during the backup');
+        if (timestamp(current.optimes.lastCommittedOpTime.ts) >= end) quit(0);
+        sleep(1000);
+        current = status();
+    }
+    throw Error('The oplog boundary was not committed by a MongoDB majority');
+}
+JS
+}
+
+boundary() {
+    pilot_compose run --rm -T --no-deps --pull never --entrypoint mongosh \
+        -e "PILOT_BACKUP_PHASE=$1" -e "PILOT_MONGO_SEEDS=$PILOT_MONGO_SEEDS" \
+        -v "$work:/run/pilot-backup:ro" mongo-client --norc --nodb --quiet --file /run/pilot-backup/check.js </dev/null
+}
+
+create() {
+    : "${PILOT_BACKUP_RECIPIENT:?Configure an age backup recipient}"
+    : "${PILOT_MONGO_SEEDS:?Configure three dedicated Testnews MongoDB aliases}"
+    lock_store
+    mkdir -p -- "$PILOT_HOME/state"
+    work="$(mktemp -d "$PILOT_HOME/state/.quorum-backup.XXXXXXXX")"
+    write_config
+    boundary before > "$work/before.json"
+    unfinished="$(mktemp "$store/.unfinished.XXXXXXXX")"
+    pilot_compose run --rm -T --no-deps --pull never --entrypoint mongodump \
+        -v "$work:/run/pilot-backup:ro" mongo-client \
+        --config /run/pilot-backup/config.json --archive --gzip --oplog </dev/null |
+        python3 "$archive" pack | age -r "$PILOT_BACKUP_RECIPIENT" > "$unfinished"
+    boundary after >&2
+    local stamp candidate
+    stamp="$(verify "$unfinished")"
+    candidate="$store/candidate-$stamp-${unfinished##*.}.tar.age"
+    mv -T -- "$unfinished" "$candidate"
+    unfinished=
+    printf '%s\n' "$candidate"
+}
+
+commit() {
+    lock_store
+    local candidate name stamp previous
+    [[ "$1" == /* && -f "$1" && ! -L "$1" ]] || {
+        echo 'Specify an absolute path to a regular backup candidate.' >&2
+        exit 1
+    }
+    candidate="$(realpath -- "$1")"
+    name="${candidate##*/}"
+    [[ "$candidate" == "$store/$name" && "$name" =~ ^candidate-[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]+\.tar\.age$ ]] || {
+        echo 'Specify an absolute candidate path from this backup directory.' >&2
+        exit 1
+    }
+    stamp="$(verify "$candidate")"
+    [[ "$name" == "candidate-$stamp-"* ]]
+    if [[ -e "$latest" || -L "$latest" ]]; then
+        previous="$(verify "$latest")"
+        [[ "$stamp" > "$previous" ]] || { echo 'The candidate is not newer than the committed backup.' >&2; exit 1; }
+    fi
+    python3 - "$candidate" "$latest" <<'PY'
+import os
+import sys
+
+candidate, latest = sys.argv[1:]
+with open(candidate, 'rb') as stream:
+    os.fsync(stream.fileno())
+os.replace(candidate, latest)
+fd = os.open(os.path.dirname(latest), os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+    printf 'Committed verified %s UTC at %s\n' "$stamp" "$latest"
+}
+
+case "${1:-}" in
+    create) [[ $# == 1 ]]; create ;;
+    verify) [[ $# == 2 ]]; verify "$2" ;;
+    commit) [[ $# == 2 ]]; commit "$2" ;;
+    stream)
+        [[ $# == 2 ]]
+        verify "$2" >&2
+        age --decrypt -i "$PILOT_BACKUP_IDENTITY" -- "$2" | python3 "$archive" extract
+        ;;
+    *) echo 'Usage: backup-quorum create | verify FILE | commit CANDIDATE | stream FILE' >&2; exit 64 ;;
+esac
