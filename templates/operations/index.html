@@ -25,6 +25,11 @@
         <li class="nav-item" role="presentation">
             <button class="nav-link" id="source-list-tab" data-bs-toggle="tab" data-bs-target="#source-list-panel" type="button" role="tab" aria-controls="source-list-panel" aria-selected="false">{{ t('Source List') }}</button>
         </li>
+        {% if maintenance_alerts_enabled %}
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="maintenance-alerts-tab" data-bs-toggle="tab" data-bs-target="#maintenance-alerts-panel" type="button" role="tab" aria-controls="maintenance-alerts-panel" aria-selected="false">{{ t('Maintenance Alerts') }}</button>
+        </li>
+        {% endif %}
         {% if failover_enabled %}
         <li class="nav-item" role="presentation">
             <button class="nav-link" id="failover-tab" data-bs-toggle="tab" data-bs-target="#failover-panel" type="button" role="tab" aria-controls="failover-panel" aria-selected="false">{{ t('Failover') }}</button>
@@ -33,6 +38,33 @@
     </ul>
 
     <div class="tab-content">
+    {% if maintenance_alerts_enabled %}
+    <section class="tab-pane fade" id="maintenance-alerts-panel" role="tabpanel" aria-labelledby="maintenance-alerts-tab" tabindex="0">
+        <form id="maintenance-alerts-form" class="card shadow-sm border-0 mb-4" data-url="/api/operations/maintenance-alerts">
+            <div class="card-body p-4">
+                <h2 class="h5 mb-2">{{ t('Outage email recipients') }}</h2>
+                <p class="text-muted mb-4">{{ t('Get an email when a Testnews host or core service fails three checks in a row.') }}</p>
+                <fieldset id="maintenance-alerts-fields" disabled>
+                    <div class="form-check form-switch mb-4">
+                        <input class="form-check-input" type="checkbox" id="maintenance-alerts-enabled">
+                        <label class="form-check-label" for="maintenance-alerts-enabled">{{ t('Enable outage emails') }}</label>
+                    </div>
+                    <p class="small text-muted" id="maintenance-alerts-address-help">{{ t('Use one email address per line, or separate addresses with commas. To is required when emails are enabled.') }}</p>
+                    <div class="row g-3">
+                        {% for kind, label in [('to', 'To'), ('cc', 'CC'), ('bcc', 'BCC')] %}
+                        <div class="col-md-4">
+                            <label class="form-label fw-semibold" for="maintenance-alerts-{{ kind }}">{{ t(label) }}</label>
+                            <textarea class="form-control" id="maintenance-alerts-{{ kind }}" rows="3" aria-describedby="maintenance-alerts-address-help" spellcheck="false" autocomplete="off"></textarea>
+                        </div>
+                        {% endfor %}
+                    </div>
+                    <button class="btn btn-primary mt-4" type="submit">{{ t('Save alert settings') }}</button>
+                </fieldset>
+                <p id="maintenance-alerts-message" class="small mt-3 mb-0" role="status"></p>
+            </div>
+        </form>
+    </section>
+    {% endif %}
     {% if failover_enabled %}
     <section class="tab-pane fade" id="failover-panel" role="tabpanel" aria-labelledby="failover-tab" tabindex="0">
         <div class="card shadow-sm border-0 mb-4">
@@ -288,5 +320,5 @@
     'resetNewsletterRecordsUrl': url_for('operations.reset_newsletter_records'),
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/operations/index.js', v='20261204-testnews') }}"></script>
+<script src="{{ url_for('static', filename='js/operations/index.js', v='20261204-maintenance-alerts') }}"></script>
 {% endblock %}

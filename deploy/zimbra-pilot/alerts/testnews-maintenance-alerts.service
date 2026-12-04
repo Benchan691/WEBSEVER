@@ -1,0 +1,27 @@
+[Unit]
+Description=Testnews maintenance email alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=testnews-watch
+StateDirectory=testnews-maintenance-alerts
+StateDirectoryMode=0700
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=secrets.json:/etc/testnews-maintenance-alerts/secrets.json
+LoadCredential=peer-key:/etc/testnews-maintenance-alerts/peer-key
+BindReadOnlyPaths=/etc/testnews-maintenance-alerts/hosts:/etc/hosts
+InaccessiblePaths=-/run/nscd
+ExecStart=/opt/testnews-maintenance-alerts/venv/bin/python /opt/testnews-maintenance-alerts/monitor.py --config /etc/testnews-maintenance-alerts/config.json --credentials ${CREDENTIALS_DIRECTORY}/secrets.json --identity ${CREDENTIALS_DIRECTORY}/peer-key
+Restart=always
+RestartSec=5s
+NotifyAccess=main
+WatchdogSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

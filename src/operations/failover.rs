@@ -82,7 +82,7 @@ pub(super) fn enabled() -> bool {
     env::var("PILOT_FAILOVER_URL").is_ok_and(|url| !url.trim().is_empty())
 }
 
-fn allows_policy_write(headers: &HeaderMap, configured_origin: &str) -> bool {
+pub(super) fn allows_policy_write(headers: &HeaderMap, configured_origin: &str) -> bool {
     let Some(url) = https_origin(configured_origin) else {
         return false;
     };

@@ -9,6 +9,11 @@
     const failoverTab = document.getElementById('failover-tab');
     const failoverForm = document.getElementById('failover-form');
     const failoverState = { revision: null, dirty: false, busy: false, stale: false };
+    const maintenanceTab = document.getElementById('maintenance-alerts-tab');
+    const maintenanceForm = document.getElementById('maintenance-alerts-form');
+    const maintenanceRecipients = ['to', 'cc', 'bcc'];
+    let maintenanceRevision = null;
+    let maintenanceBusy = false;
 
     function showMessage(text, type) {
         const box = document.getElementById('message');
@@ -656,6 +661,43 @@
         }
     }
 
+    function showMaintenanceMessage(message, style) {
+        const container = document.getElementById('maintenance-alerts-message');
+        container.className = 'small mt-3 mb-0 text-' + style;
+        container.textContent = message;
+    }
+
+    function renderMaintenanceSettings(settings) {
+        maintenanceRevision = settings.revision;
+        document.getElementById('maintenance-alerts-enabled').checked = settings.enabled;
+        maintenanceRecipients.forEach(function (kind) {
+            document.getElementById('maintenance-alerts-' + kind).value = settings[kind].join('\n');
+        });
+    }
+
+    async function updateMaintenanceSettings(input) {
+        if (maintenanceBusy) return;
+        maintenanceBusy = true;
+        const fields = document.getElementById('maintenance-alerts-fields');
+        fields.disabled = true;
+        showMaintenanceMessage('', 'muted');
+        try {
+            const options = input ? {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(input),
+            } : { cache: 'no-store' };
+            renderMaintenanceSettings(await requestJson(maintenanceForm.dataset.url, options));
+            if (input) showMaintenanceMessage(t('Alert settings saved.'), 'success');
+        } catch (error) {
+            if (!input) maintenanceRevision = null;
+            showMaintenanceMessage(error.message || t('Unable to access maintenance alert settings.'), 'danger');
+        } finally {
+            maintenanceBusy = false;
+            fields.disabled = maintenanceRevision === null;
+        }
+    }
+
     document.getElementById('templates-tab').addEventListener('shown.bs.tab', function () {
         if (!templatesLoaded) loadTemplates();
     });
@@ -665,6 +707,8 @@
     document.getElementById('refresh-btn').addEventListener('click', function () {
         if (failoverTab && failoverTab.classList.contains('active')) {
             loadFailover(true);
+        } else if (maintenanceTab && maintenanceTab.classList.contains('active')) {
+            updateMaintenanceSettings();
         } else if (document.getElementById('templates-tab').classList.contains('active')) {
             loadTemplates();
         } else if (document.getElementById('source-list-tab').classList.contains('active')) {
@@ -685,6 +729,24 @@
         setInterval(function () {
             if (failoverTab.classList.contains('active')) loadFailover(false);
         }, refreshMs);
+    }
+    if (maintenanceTab) {
+        maintenanceTab.addEventListener('shown.bs.tab', function () {
+            if (maintenanceRevision === null) updateMaintenanceSettings();
+        });
+        maintenanceForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            if (maintenanceRevision === null) return;
+            const input = {
+                revision: maintenanceRevision,
+                enabled: document.getElementById('maintenance-alerts-enabled').checked,
+            };
+            maintenanceRecipients.forEach(function (kind) {
+                input[kind] = document.getElementById('maintenance-alerts-' + kind).value
+                    .split(/[,\n]/).map(function (value) { return value.trim(); }).filter(Boolean);
+            });
+            updateMaintenanceSettings(input);
+        });
     }
     loadHealth();
     setInterval(loadHealth, refreshMs);

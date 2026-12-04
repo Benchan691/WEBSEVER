@@ -1,0 +1,31 @@
+{
+  "node": "primary",
+  "vip": "192.0.2.30",
+  "nodes": {
+    "primary": {
+      "address": "192.0.2.10",
+      "mongo_host": "mongo-primary.testnews.test",
+      "backend_host": "testnews-primary.example.invalid"
+    },
+    "standby": {
+      "address": "192.0.2.20",
+      "mongo_host": "mongo-standby.testnews.test",
+      "backend_host": "testnews-standby.example.invalid"
+    },
+    "third": {
+      "address": "100.64.0.30",
+      "mongo_host": "mongo-third.testnews.test"
+    }
+  },
+  "entry_ca": "/etc/testnews-edge/client-ca.pem",
+  "backend_ca": "/etc/testnews-edge/backend-ca.pem",
+  "mongo_ca": "/etc/testnews-maintenance-alerts/mongo-ca.pem",
+  "ssh_known_hosts": "/etc/testnews-maintenance-alerts/known_hosts",
+  "smtp": {
+    "host": "smtp.example.invalid",
+    "port": 25,
+    "mode": "starttls",
+    "sender": "testnews-alerts@example.invalid",
+    "ca_file": "/etc/testnews-maintenance-alerts/smtp-ca.pem"
+  }
+}

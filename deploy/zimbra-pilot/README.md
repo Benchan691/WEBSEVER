@@ -19,6 +19,8 @@ Run the Compose project `zimbra-pilot` on two private hosts. Configure their sep
 
 ## Operate and recover
 
+- For the current three-member deployment, configure outage email recipients in **Operations → Maintenance Alerts**. [Maintenance alert setup](ALERTS.md)
+
 - In **Operations → Failover**, top admins set the number of failed checks and choose the policy. Check status locally on standby with `./pilot-ha status` or `journalctl -u zimbra-pilot-ha.service`. The standby persists settings independently of MongoDB. Record the cause of an isolation failure before promotion.
 - Pause automatic checks for pilot maintenance using `./pilot-ha maintenance on` and `off` on the standby. To transfer the active role, use `./pilot-ha switch-to standby`. If the primary is unreachable or its Docker engine is down, the controller waits for three failed checks and for the primary lease to expire. It then blocks the old MongoDB replication on port 27117 in both directions and restores the latest durable local replica to a fresh volume. When Docker is healthy and the primary answers, the controller stops and fences its pilot directly. The firewall rule persists across standby reboots until a verified rejoin. The same URL moves after the restored app passes readiness.
 - To return to the original primary, issue the restricted `ha-fence` command from the standby and run `./pilot-mongo rejoin` on the fenced primary. Run `./pilot-ha allow-rejoin` on the standby to confirm the primary's writers are stopped and its fresh replica is ready before reopening replication. Add the rebuilt primary with `./pilot-mongo peer` on the standby. Verify synchronization before running `./pilot-ha switch-to primary` on the standby.

@@ -9,6 +9,7 @@ use mongodb::bson::{self, Bson, doc};
 use serde_json::{Value, json};
 
 mod failover;
+mod maintenance_alerts;
 
 const CATALOG: &[(&str, &str, &str)] = &[
     ("title", "Title", "The advisory or vulnerability title."),
@@ -288,6 +289,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
     if ctx.path == "/api/operations/failover" {
         return Some(failover::handle(state, ctx).await);
     }
+    if ctx.path == "/api/operations/maintenance-alerts" {
+        return Some(maintenance_alerts::handle(state, ctx).await);
+    }
     if ctx.path == "/api/operations/newsletter-records/reset" && ctx.method == Method::POST {
         if !ctx.is_top_admin(state) {
             return Some(view::error(
@@ -333,7 +337,10 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             state,
             ctx,
             "operations/index.html",
-            json!({"failover_enabled":failover::enabled()}),
+            json!({
+                "failover_enabled": failover::enabled(),
+                "maintenance_alerts_enabled": maintenance_alerts::enabled(state),
+            }),
         ));
     }
     if ctx.path == "/api/operations/health" && ctx.method == Method::GET {
