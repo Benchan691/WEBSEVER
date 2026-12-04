@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="{{ html_language }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ report.title }}</title>
+    <style>
+        body { color:#17212b; background:#fff; font:15px/1.5 system-ui, sans-serif; margin:0; }
+        main { max-width:1120px; margin:auto; padding:24px; }
+        h1 { font-size:28px; line-height:1.2; margin:0 0 8px; }
+        h2 { font-size:18px; margin:24px 0 8px; }
+        .period { color:#475569; margin:0; }
+        .table-scroll { overflow-x:auto; }
+        .sources a { display:block; overflow-wrap:anywhere; }
+        .cell-list { margin:0; padding-left:18px; }
+    </style>
+    {% if report_language == 'zh' %}
+        {% set headings = {
+            'period': '報告期間',
+            'source_count': '來源紀錄',
+            'priority': '優先處理',
+            'findings': '調查結果',
+            'severity': '嚴重程度',
+            'finding_product': '發現與受影響產品',
+            'affected_product': '受影響產品',
+            'unconfirmed_product': '產品待確認',
+            'impact': '影響',
+            'recommended_action': '建議行動',
+            'sources': '來源',
+            'conclusion': '結論',
+            'active': '已有在野利用紀錄',
+            'missing_date': '日期不詳',
+            'no_cve': '沒有對應的 CVE',
+            'hong_kong_time': '香港時間',
+            'dated': '附日期',
+        } %}
+        {% set actions = {'Patch or upgrade':'修補或升級', 'Mitigate':'緩解', 'Investigate':'調查', 'Monitor':'監察'} %}
+        {% set severities = {'Critical':'極嚴重', 'High':'高', 'Medium':'中', 'Low':'低', 'Unknown':'不詳'} %}
+    {% elif report_language == 'ch' %}
+        {% set headings = {
+            'period': '报告期间',
+            'source_count': '来源记录',
+            'priority': '优先处理',
+            'findings': '调查结果',
+            'severity': '严重程度',
+            'finding_product': '发现与受影响产品',
+            'affected_product': '受影响产品',
+            'unconfirmed_product': '产品待确认',
+            'impact': '影响',
+            'recommended_action': '建议行动',
+            'sources': '来源',
+            'conclusion': '结论',
+            'active': '已有在野利用记录',
+            'missing_date': '日期不详',
+            'no_cve': '没有对应的 CVE',
+            'hong_kong_time': '香港时间',
+            'dated': '附日期',
+        } %}
+        {% set actions = {'Patch or upgrade':'修补或升级', 'Mitigate':'缓解', 'Investigate':'调查', 'Monitor':'监控'} %}
+        {% set severities = {'Critical':'极严重', 'High':'高', 'Medium':'中', 'Low':'低', 'Unknown':'不详'} %}
+    {% else %}
+        {% set headings = {
+            'period': 'Reporting period (source publication dates)',
+            'source_count': 'Source records',
+            'priority': 'Priority finding',
+            'findings': 'Findings',
+            'severity': 'Severity',
+            'finding_product': 'Finding and affected product',
+            'affected_product': 'Affected product',
+            'unconfirmed_product': 'Product unconfirmed',
+            'impact': 'Impact',
+            'recommended_action': 'Recommended action',
+            'sources': 'Sources',
+            'conclusion': 'Conclusion',
+            'active': 'Documented active exploitation',
+            'missing_date': 'Publication dates unavailable',
+            'no_cve': 'No CVE listed',
+            'hong_kong_time': 'Hong Kong time',
+            'dated': 'dated',
+        } %}
+        {% set actions = {} %}
+        {% set severities = {} %}
+    {% endif %}
+    {% set by_product = report.schema_version == 3 %}
+    {% set rows = report.products if by_product else report.findings %}
+    {% macro issue_label(finding) %}
+        {% if finding.cves %}{{ finding.cves|join(', ') }}{% else %}{{ finding.titles[0] }}{% endif %}
+        {% if finding.scope %} · {{ finding.scope }}{% endif %}
+    {% endmacro %}
+    {% set cell = 'border:1px solid #dbe2ea;padding:10px;text-align:left;vertical-align:top;' %}
+</head>
+<body>
+<main>
+    <h1>{{ report.title }}</h1>
+    <p class="period"><strong>{{ headings.period }}</strong>
+        {% if report.period.start %}
+            {{ report.period.start }}{% if report.period.end != report.period.start %} – {{ report.period.end }}{% endif %}
+            ({{ headings.hong_kong_time }})
+        {% else %}
+            {{ headings.missing_date }}
+        {% endif %}
+        · {{ headings.source_count }} {{ report.source_count }}
+        {% if report.period.dated_sources and report.period.dated_sources < report.source_count %}
+            ({{ report.period.dated_sources }}/{{ report.source_count }} {{ headings.dated }})
+        {% endif %}
+    </p>
+    <h2>{{ headings.priority }}</h2>
+    <p>
+        <strong>{{ report.priority.title }}</strong>
+        {% if report.priority.product and report.priority.product != report.priority.title %} · {{ report.priority.product }}{% endif %}
+        {% if report.priority.cves %} · {{ report.priority.cves|join(', ') }}{% endif %}
+        {% if report.priority.active_exploitation %} · {{ headings.active }}{% endif %}
+        <br>{{ report.priority.recommendation }}
+    </p>
+
+    <h2 id="findings-heading">{{ headings.findings }}</h2>
+    <div class="table-scroll">
+        <table aria-labelledby="findings-heading" style="width:100%;border-collapse:collapse;font-size:14px;">
+            <thead style="background:#edf2f8;">
+                <tr>
+                    {% for heading in [headings.severity, (headings.affected_product if by_product else headings.finding_product), 'CVEs', headings.impact, headings.recommended_action, headings.sources] %}
+                        <th scope="col" style="{{ cell }}">{{ heading }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                    {% set findings = row.findings if by_product else [row] %}
+                    <tr>
+                        <td style="{{ cell }}"><strong>{{ severities[row.severity]|default(row.severity) }}</strong>
+                            {% if row.active_exploitation %}<br>{{ headings.active }}{% endif %}
+                        </td>
+                        <td style="{{ cell }}">
+                            {% if by_product %}
+                                <strong>{{ row.product or headings.unconfirmed_product }}</strong>
+                                {% if row.vendor %}<div>{{ row.vendor }}</div>{% endif %}
+                            {% else %}
+                                {% if row.product %}<strong>{{ row.product }}</strong>{% endif %}
+                                {% for title in row.titles if title != row.product %}
+                                    <div>{{ title }}</div>
+                                {% endfor %}
+                            {% endif %}
+                        </td>
+                        <td style="{{ cell }}">
+                            {% for id in row.cves %}<div>{{ id }}</div>{% else %}{{ headings.no_cve }}{% endfor %}
+                        </td>
+                        <td style="{{ cell }}">
+                            {% for finding in findings %}
+                                <div{% if not loop.first %} style="margin-top:10px;padding-top:8px;border-top:1px solid #dbe2ea;"{% endif %}>
+                                    {% if by_product %}
+                                        {% if findings|length > 1 or finding.scope %}<strong>{{ issue_label(finding) }}</strong><br>{% endif %}
+                                        {% if finding.cves %}{% for title in finding.titles %}<div>{{ title }}</div>{% endfor %}{% endif %}
+                                        {% if not finding.cves and findings|length == 1 and not finding.scope %}<div>{{ finding.titles[0] }}</div>{% endif %}
+                                    {% endif %}
+                                    {% if finding.impact|length == 1 %}{{ finding.impact[0] }}
+                                    {% else %}<ul class="cell-list">{% for item in finding.impact %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+                                </div>
+                            {% endfor %}
+                        </td>
+                        <td style="{{ cell }}">
+                            {% for finding in findings %}
+                                <div{% if not loop.first %} style="margin-top:10px;padding-top:8px;border-top:1px solid #dbe2ea;"{% endif %}>
+                                    {% if by_product and (findings|length > 1 or finding.scope) %}<div>{{ issue_label(finding) }}</div>{% endif %}
+                                    <strong>{{ actions[finding.action]|default(finding.action) }}</strong><br>{{ finding.recommendation }}
+                                </div>
+                            {% endfor %}
+                        </td>
+                        <td class="sources" style="{{ cell }}">
+                            {% for source in row.references %}
+                                {% if source.url %}<a href="{{ source.url }}" style="display:block;color:#075a9c;">{{ source.title }}</a>
+                                {% else %}<div>{{ source.title }}</div>{% endif %}
+                            {% endfor %}
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    <h2>{{ headings.conclusion }}</h2>
+    <ul>{% for line in report.conclusion %}<li>{{ line }}</li>{% endfor %}</ul>
+</main>
+</body>
+</html>

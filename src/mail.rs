@@ -68,14 +68,19 @@ fn smtp_transport(
 }
 fn message(
     from: &lettre::message::Mailbox,
-    recipient: &str,
+    recipients: &[String],
     copies: &CopyRecipients,
     subject: &str,
     html: &str,
 ) -> Result<Message, String> {
-    let mut builder = Message::builder().from(from.clone()).to(recipient
-        .parse()
-        .map_err(|e: lettre::address::AddressError| e.to_string())?);
+    let mut builder = Message::builder().from(from.clone());
+    for recipient in recipients {
+        builder = builder.to(recipient
+            .trim()
+            .to_lowercase()
+            .parse()
+            .map_err(|e: lettre::address::AddressError| e.to_string())?);
+    }
     for email in &copies.cc {
         builder = builder.cc(email
             .parse()
@@ -110,12 +115,32 @@ pub async fn send(
     }
     let (transport, from) = smtp_transport(state)?;
     for recipient in recipients {
-        let normalized = recipient.trim().to_lowercase();
         transport
-            .send(message(&from, &normalized, copies, subject, html)?)
+            .send(message(
+                &from,
+                std::slice::from_ref(recipient),
+                copies,
+                subject,
+                html,
+            )?)
             .await
             .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub(crate) async fn send_group(
+    state: &AppState,
+    recipients: &[String],
+    copies: &CopyRecipients,
+    subject: &str,
+    html: &str,
+) -> Result<(), String> {
+    let (transport, from) = smtp_transport(state)?;
+    transport
+        .send(message(&from, recipients, copies, subject, html)?)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -129,7 +154,7 @@ mod tests {
         let rendered = String::from_utf8(
             message(
                 &from,
-                "recipient@example.com",
+                &["recipient@example.com".into()],
                 &CopyRecipients::default(),
                 "Security update",
                 "<p>Styled security notification</p>",
@@ -146,7 +171,7 @@ mod tests {
         let from = "newsletter@example.com".parse().unwrap();
         let email = message(
             &from,
-            "to@example.com",
+            &["to@example.com".into(), "another@example.com".into()],
             &CopyRecipients {
                 cc: vec!["cc@example.com".into()],
                 bcc: vec!["hidden@example.com".into()],
@@ -163,10 +188,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             recipients,
-            ["to@example.com", "cc@example.com", "hidden@example.com"]
+            [
+                "to@example.com",
+                "another@example.com",
+                "cc@example.com",
+                "hidden@example.com"
+            ]
         );
         let rendered = String::from_utf8(email.formatted()).unwrap();
-        assert!(rendered.contains("To: to@example.com\r\n"));
+        assert!(rendered.contains("To: to@example.com, another@example.com\r\n"));
         assert!(rendered.contains("Cc: cc@example.com\r\n"));
         assert!(!rendered.contains("Bcc:"));
         assert!(!rendered.contains("hidden@example.com"));

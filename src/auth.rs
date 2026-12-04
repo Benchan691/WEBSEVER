@@ -22,6 +22,9 @@ const TWO_FACTOR_COLLECTION: &str = "zimbra_login_challenges";
 const TWO_FACTOR_MAX_ATTEMPTS: i32 = 5;
 const TWO_FACTOR_MAX_LIFETIME_SECONDS: u64 = 300;
 
+// Coordinate account removal with provisioning, subscription writes, and delivery.
+pub(crate) static ACCOUNT_CHANGES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 pub fn key(value: &str) -> String {
     value.trim().to_lowercase()
 }
@@ -445,6 +448,7 @@ async fn finish_zimbra_login(
             );
         }
     };
+    let _account_changes = ACCOUNT_CHANGES.read().await;
     let now = bson::DateTime::now();
     let coll = accounts(state);
     let existing = coll
@@ -747,6 +751,72 @@ async fn cancel_two_factor_login(state: &AppState, ctx: &ReqCtx) -> Response {
     response
 }
 
+async fn delete_portal_account(state: &AppState, ctx: &ReqCtx, account_id: &str) -> Response {
+    if !ctx.is_top_admin(state) {
+        return view::error(StatusCode::FORBIDDEN, "Administrator access required.");
+    }
+    let Some(id) = db::object_id(account_id) else {
+        return view::error(StatusCode::BAD_REQUEST, "Invalid account ID.");
+    };
+    let _account_changes = ACCOUNT_CHANGES.write().await;
+    let users = accounts(state);
+    let account_filter = doc! {"_id": id};
+    let account = match users.find_one(account_filter.clone()).await {
+        Ok(account) => account,
+        Err(error) => {
+            tracing::error!(%id, %error, "Unable to look up Portal account for deletion");
+            return view::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Unable to delete the account. Please retry.",
+            );
+        }
+    };
+    if ctx.user_id() == Some(id)
+        || account.as_ref().is_some_and(|user| {
+            db::string(user, "role").eq_ignore_ascii_case("admin")
+                || (db::string(user, "auth_source") == "local"
+                    && key(&db::string(user, "username")) == key(&state.cfg.bootstrap_username))
+        })
+    {
+        return view::error(
+            StatusCode::FORBIDDEN,
+            "Administrator accounts cannot be deleted.",
+        );
+    }
+
+    let subscriptions = db::collection(&state.web, "sub_account");
+    let owned = doc! {"owner_user_id": id};
+    let managed_local = doc! {"managed_by_user_id": id, "local_subscription": true};
+    let related = doc! {"$or": [&owned, &managed_local]};
+    let removed: mongodb::error::Result<()> = async {
+        // Suspend delivery before revoking access. Keep the owner-linked rows until
+        // the account is removed so a failed cleanup can be retried from the list.
+        for enabled in ["newsletter_profile.enabled", "report_profile.enabled"] {
+            subscriptions
+                .update_many(
+                    doc! {"$and": [&related, &doc! {enabled: true}]},
+                    doc! {"$set": {enabled: false}},
+                )
+                .await?;
+        }
+        subscriptions.delete_many(managed_local).await?;
+        users.delete_one(account_filter).await?;
+        subscriptions.delete_many(owned).await?;
+        Ok(())
+    }
+    .await;
+    match removed {
+        Ok(()) => view::json_response(StatusCode::OK, json!({"success": true})),
+        Err(error) => {
+            tracing::error!(%id, %error, "Unable to finish removing Portal account data");
+            view::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Unable to delete the account. Please retry.",
+            )
+        }
+    }
+}
+
 pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
     match (ctx.method.clone(), ctx.path.as_str()) {
         (Method::GET, "/login") => {
@@ -799,6 +869,11 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             ));
         }
         _ => {}
+    }
+    if ctx.method == Method::DELETE
+        && let Some(id) = ctx.path.strip_prefix("/api/admin/accounts/")
+    {
+        return Some(delete_portal_account(state, ctx, id).await);
     }
     if ctx.path.starts_with("/api/admin/") || ctx.path.starts_with("/api/organization/members") {
         return Some(view::error(
@@ -907,6 +982,119 @@ mod tests {
         assert_eq!(
             masked_email("sunshine.wong@example.com"),
             "s***@example.com"
+        );
+    }
+    #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI"]
+    async fn portal_account_deletion_is_admin_only_and_cleans_linked_subscriptions() {
+        use crate::reviews::search_tests::{report_request, test_state};
+
+        let state = test_state().await;
+        let account_id = ObjectId::new();
+        let other_id = ObjectId::new();
+        let account = doc! {
+            "_id": account_id, "role": "user", "auth_source": "zimbra",
+            "username": "owner@example.test",
+        };
+        let users = accounts(&state);
+        let subscriptions = db::collection(&state.web, "sub_account");
+        let route = format!("/api/admin/accounts/{account_id}");
+        let mut request = report_request(&state, Method::DELETE, &route, Value::Null);
+        let admin_id = request.user_id().unwrap();
+        users
+            .insert_many([
+                request.user.as_ref().unwrap().clone(),
+                account.clone(),
+                doc! {"_id": other_id, "role": "user", "auth_source": "zimbra", "username": "other@example.test"},
+            ])
+            .await
+            .unwrap();
+        let mail = "shared@example.test";
+        let owned = ObjectId::new();
+        let managed = ObjectId::new();
+        let independent = ObjectId::new();
+        let admin_subscription = ObjectId::new();
+        subscriptions
+            .insert_many([
+                doc! {"_id": owned, "owner_user_id": account_id, "managed_by_user_id": admin_id,
+                    "emails": [mail], "newsletter_profile": {"enabled": true}, "report_profile": bson::Bson::Null},
+                doc! {"_id": managed, "managed_by_user_id": account_id, "local_subscription": true,
+                    "emails": [mail], "report_profile": {"enabled": true}},
+                doc! {"_id": independent, "owner_user_id": other_id, "managed_by_user_id": account_id,
+                    "emails": [mail], "newsletter_profile": {"enabled": true}},
+                doc! {"_id": admin_subscription, "managed_by_user_id": admin_id, "local_subscription": true,
+                    "emails": [mail]},
+            ])
+            .await
+            .unwrap();
+
+        let mut owner_request = report_request(&state, Method::DELETE, &route, Value::Null);
+        owner_request.user = Some(account.clone());
+        assert_eq!(
+            handle(&state, &owner_request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let admin_route = format!("/api/admin/accounts/{admin_id}");
+        let admin_request = report_request(&state, Method::DELETE, &admin_route, Value::Null);
+        assert_eq!(
+            handle(&state, &admin_request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut headers = HeaderMap::new();
+        let session = session_cookie(&state, &account);
+        headers.insert(
+            header::COOKIE,
+            session.split(';').next().unwrap().parse().unwrap(),
+        );
+        assert!(current_user(&state, &headers).await.is_some());
+        assert_eq!(
+            handle(&state, &request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(current_user(&state, &headers).await.is_none());
+        assert_eq!(
+            users
+                .count_documents(doc! {"_id": {"$in": [admin_id, other_id]}})
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            subscriptions
+                .count_documents(doc! {"_id": {"$in": [owned, managed]}})
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            subscriptions
+                .count_documents(doc! {"_id": {"$in": [independent, admin_subscription]}})
+                .await
+                .unwrap(),
+            2
+        );
+
+        subscriptions
+            .insert_one(doc! {"_id": owned, "owner_user_id": account_id})
+            .await
+            .unwrap();
+        assert_eq!(
+            handle(&state, &request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(
+            subscriptions
+                .find_one(doc! {"_id": owned})
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        request.path = "/api/admin/accounts/invalid".into();
+        assert_eq!(
+            handle(&state, &request).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
         );
     }
     fn dummy() -> crate::config::Config {

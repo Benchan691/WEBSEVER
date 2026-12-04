@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{{ newsletter.title }}</title>
+    <title>{% block document_title %}{{ newsletter.title }}{% endblock %}</title>
     <style>
         body { font-family: Tahoma, Arial, sans-serif; font-size: 12px; line-height: 1.5; color: #111; }
         h1 { text-align: center; font-size: 22px; }
@@ -18,7 +18,8 @@
 </head>
 <body>
     <p>{{ newsletter.labels.greeting }}</p>
-    {% if newsletter.extra %}<div class="template-extra">{{ newsletter.extra }}</div>{% endif %}
+    {% if newsletter.extra %}<div class="template-extra">{{ newsletter.extra|email_note }}</div>{% endif %}
+    {% block source_metadata %}{% endblock %}
 
     {% for field in newsletter.field_order %}
     {% if field == 'title' %}
@@ -50,7 +51,7 @@
 
     {% elif field == 'impacts' and newsletter.show_impacts %}
     <p><b>{{ newsletter.labels.impacts }}</b></p>
-    <ul>{% for value in newsletter.impacts %}<li>{{ value }}</li>{% else %}<li>{{ newsletter.labels.not_specified }}</li>{% endfor %}</ul>
+    <ul>{% for value in newsletter.impacts %}<li>{{ value|nl2br }}</li>{% else %}<li>{{ newsletter.labels.not_specified }}</li>{% endfor %}</ul>
 
     {% elif field == 'affected' and newsletter.show_affected %}
     <p><b>{{ newsletter.labels.affected }}</b></p>
@@ -62,13 +63,13 @@
         <thead><tr>{% for header in newsletter.affected_table.headers %}<th>{{ header }}</th>{% endfor %}</tr></thead>
         <tbody>
         {% for row in newsletter.affected_table.rows %}
-            <tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>
+            <tr>{% for cell in row %}<td>{{ cell|nl2br }}</td>{% endfor %}</tr>
         {% endfor %}
         </tbody>
     </table>
     {% endif %}
     {% else %}
-    <ul>{% for value in newsletter.affected %}<li>{{ value }}</li>{% else %}<li>{{ newsletter.labels.not_specified }}</li>{% endfor %}</ul>
+    <ul>{% for value in newsletter.affected %}<li>{{ value|nl2br }}</li>{% else %}<li>{{ newsletter.labels.not_specified }}</li>{% endfor %}</ul>
     {% endif %}
 
     {% elif field == 'cves' and newsletter.cves %}
@@ -77,7 +78,7 @@
 
     {% elif field == 'recommendations' and newsletter.show_recommendations %}
     <p><b>{{ newsletter.labels.recommendations }}</b></p>
-    <ul>{% for value in newsletter.recommendations %}<li>{{ value }}</li>{% else %}<li>{{ newsletter.labels.default_recommendation }}</li>{% endfor %}</ul>
+    <ul>{% for value in newsletter.recommendations %}<li>{{ value|nl2br }}</li>{% else %}<li>{{ newsletter.labels.default_recommendation }}</li>{% endfor %}</ul>
 
     {% elif field == 'references' %}
     <p><b>{{ newsletter.labels.references }}</b></p>
@@ -89,6 +90,6 @@
     {% endif %}
     {% endfor %}
 
-    <p>{{ newsletter.footer }}</p>
+    {% if newsletter.footer %}<p>{{ newsletter.footer|nl2br }}</p>{% endif %}
 </body>
 </html>

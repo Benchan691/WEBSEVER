@@ -1,86 +1,36 @@
 (function () {
     const {
         jobsUrl,
-        purgeEvidenceCacheUrl,
-        purgeSearchCacheUrl,
         cancelUrlTemplate,
         deleteUrlTemplate,
         logsUrlTemplate,
         translationsUrlTemplate,
     } = JSON.parse(document.getElementById('page-config').textContent);
-    const selectionStorageKey = 'vulnerabilityReviewSelections';
-    const reportModeStorageKey = 'vulnerabilityReportGenerationMode';
     const rows = document.getElementById('job-rows');
     const empty = document.getElementById('empty');
     const message = document.getElementById('message');
     const previewModal = new bootstrap.Modal(document.getElementById('preview-modal'));
-    const logModal = new bootstrap.Modal(document.getElementById('log-modal'));
+    const logModalElement = document.getElementById('log-modal');
+    const logModal = new bootstrap.Modal(logModalElement);
+    const logProgress = document.getElementById('log-progress');
+    const logDetail = document.getElementById('log-detail');
+    const logContent = document.getElementById('log-content');
+    const logTime = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Hong_Kong',
+        dateStyle: 'medium',
+        timeStyle: 'medium',
+    });
+    let openLog = null;
     const translateModal = new bootstrap.Modal(document.getElementById('translate-modal'));
     const translateLanguage = document.getElementById('translate-language');
     const translateStatus = document.getElementById('translate-status');
     const translateConfirmButton = document.getElementById('translate-confirm-btn');
-    const generationMode = document.getElementById('generation-mode');
-    const purgeEvidenceCacheButton = document.getElementById('purge-evidence-cache-btn');
-    const purgeSearchCacheButton = document.getElementById('purge-search-cache-btn');
-    const enrichedCacheHelp = document.getElementById('enriched-cache-help');
     let pollTimer = null;
     let selectedTranslateJob = null;
 
-    function selections() {
-        try { const value = JSON.parse(localStorage.getItem(selectionStorageKey) || '[]'); return Array.isArray(value) ? value : []; }
-        catch (error) { return []; }
-    }
-    function updateSelectionCount() {
-        const count = selections().length;
-        document.getElementById('selection-count').textContent = count === 1
-            ? t('{count} review selection available', {count: count})
-            : t('{count} review selections available', {count: count});
-    }
     function showMessage(text, kind) {
         message.textContent = text;
         message.className = 'alert alert-' + kind;
-    }
-    function updateLanguageField() {
-        const isEnriched = generationMode.value === 'enriched_weekly';
-        purgeEvidenceCacheButton.classList.toggle('d-none', !isEnriched);
-        purgeSearchCacheButton.classList.toggle('d-none', !isEnriched);
-        enrichedCacheHelp.classList.toggle('d-none', !isEnriched);
-        const searchPromptWrap = document.getElementById('search-prompt-wrap');
-        if (searchPromptWrap) {
-            searchPromptWrap.classList.toggle('d-none', !isEnriched);
-        }
-    }
-    function purgeSearchCache() {
-        if (!confirm(t('Purge all cached enriched search results? The next enriched weekly run will call Tavily again.'))) {
-            return;
-        }
-        purgeSearchCacheButton.disabled = true;
-        requestJson(purgeSearchCacheUrl, { method: 'POST' })
-            .then(function (body) {
-                showMessage(t('Purged {count} cached search record(s).', {count: body.deleted_count || 0}), 'success');
-            })
-            .catch(function (reason) {
-                showMessage(reason.message, 'danger');
-            })
-            .finally(function () {
-                purgeSearchCacheButton.disabled = false;
-            });
-    }
-    function purgeEvidenceCache() {
-        if (!confirm(t('Purge all cached enriched evidence extractions? The next enriched weekly run will re-call the LLM for evidence.'))) {
-            return;
-        }
-        purgeEvidenceCacheButton.disabled = true;
-        requestJson(purgeEvidenceCacheUrl, { method: 'POST' })
-            .then(function (body) {
-                showMessage(t('Purged {count} cached evidence record(s).', {count: body.deleted_count || 0}), 'success');
-            })
-            .catch(function (reason) {
-                showMessage(reason.message, 'danger');
-            })
-            .finally(function () {
-                purgeEvidenceCacheButton.disabled = false;
-            });
     }
     function languageName(code) {
         return { en: t('English'), zh: t('Traditional Chinese'), ch: t('Simplified Chinese') }[code] || code;
@@ -94,9 +44,18 @@
         });
     }
     function parseJobDate(value) {
-        if (!value) return null;
-        if (value.$date) return new Date(value.$date);
-        return new Date(value);
+        let timestamp = value;
+        if (value && typeof value === 'object') {
+            timestamp = value.$date;
+            const milliseconds = timestamp?.$numberLong;
+            if (typeof milliseconds === 'string' && /^-?\d+$/.test(milliseconds)) {
+                timestamp = Number(milliseconds);
+            }
+        }
+        if (typeof timestamp === 'string') timestamp = timestamp.trim();
+        if (typeof timestamp !== 'number' && (typeof timestamp !== 'string' || timestamp === '')) return null;
+        const date = new Date(timestamp);
+        return Number.isNaN(date.getTime()) ? null : date;
     }
     function jobProgressPercent(job) {
         if (typeof job.progress_percent === 'number') return Math.max(0, Math.min(100, job.progress_percent));
@@ -112,14 +71,13 @@
         return t('{minutes} min', {minutes: minutes});
     }
     function jobEtaText(job) {
-        if (job.status === 'queued') return t('Estimating…');
-        if (job.status !== 'running') return null;
-        const percent = jobProgressPercent(job);
-        if (percent >= 100) return null;
-        if (!percent) return t('Estimating…');
+        if (job.status !== 'running' || jobProgressPercent(job) >= 100) return null;
         const duration = formatDuration(job.estimated_seconds_remaining);
-        if (!duration) return t('Estimating…');
-        return t('~{duration} left', {duration: duration});
+        if (duration) return t('~{duration} left', {duration: duration});
+        const started = parseJobDate(job.started_at);
+        if (!started) return null;
+        const elapsed = formatDuration(Math.max(0, Math.floor((Date.now() - started.getTime()) / 1000)));
+        return t('{duration} elapsed', {duration: elapsed});
     }
     function jobFinishTimeText(job) {
         if (job.status !== 'running' || !job.estimated_seconds_remaining) return null;
@@ -130,23 +88,70 @@
         if (!text) return '';
         return text.length > maxLength ? text.slice(0, maxLength - 1) + '\u2026' : text;
     }
-    function openJobLog(job) {
-        const target = document.getElementById('log-content');
-        target.textContent = t('Loading log…');
-        logModal.show();
-        requestJson(logsUrlTemplate.replace('__JOB_ID__', job.id))
-            .then(function (body) {
-                const lines = body.logs || [];
-                target.textContent = lines.length ? lines.join('\n') : t('No log entries yet.');
-            })
-            .catch(function (reason) {
-                target.textContent = reason.message;
-            });
+    function jobIsActive(job) {
+        return job.status === 'queued' || job.status === 'running';
     }
+    function logEntry(entry) {
+        if (typeof entry === 'string') return entry;
+        if (!entry || typeof entry.message !== 'string') return '';
+        const timestamp = parseJobDate(entry.timestamp);
+        return timestamp ? logTime.format(timestamp) + ' · ' + entry.message : entry.message;
+    }
+    function renderJobLog(job, logs) {
+        const status = job.status ? t(job.status.charAt(0).toUpperCase() + job.status.slice(1)) : '';
+        const progress = [status, job.progress_label ? t(job.progress_label) : ''];
+        if (Number.isInteger(job.progress_current) && job.progress_total > 0) {
+            progress.push(t('{current} of {total} sources', {
+                current: job.progress_current, total: job.progress_total,
+            }));
+        }
+        if (Number.isFinite(job.progress_percent)) progress.push(jobProgressPercent(job) + '%');
+        const summary = [...new Set(progress.filter(Boolean))].join(' · ');
+        if (logProgress.textContent !== summary) logProgress.textContent = summary;
+        const detail = job.error || job.status_message || '';
+        if (logDetail.textContent !== detail) logDetail.textContent = detail;
+        const lines = logs.map(logEntry).filter(Boolean).join('\n') || (jobIsActive(job)
+            ? t('Waiting for the next progress update.')
+            : t('No log entries recorded.'));
+        if (logContent.textContent !== lines) logContent.textContent = lines;
+    }
+    function closeJobLog() {
+        if (!openLog) return;
+        clearTimeout(openLog.timer);
+        openLog.controller.abort();
+        openLog = null;
+    }
+    async function refreshJobLog(session) {
+        try {
+            const body = await requestJson(logsUrlTemplate.replace('__JOB_ID__', session.job.id), {
+                signal: session.controller.signal,
+                cache: 'no-store',
+            });
+            if (openLog !== session) return;
+            session.job = { ...session.job, ...body };
+            renderJobLog(session.job, Array.isArray(body.logs) ? body.logs : []);
+        } catch (error) {
+            if (openLog !== session) return;
+            logDetail.textContent = error.message;
+        }
+        if (jobIsActive(session.job)) {
+            session.timer = setTimeout(function () { refreshJobLog(session); }, 2000);
+        }
+    }
+    function openJobLog(job) {
+        closeJobLog();
+        renderJobLog(job, []);
+        logContent.textContent = t('Loading log…');
+        const session = { job, controller: new AbortController(), timer: null };
+        openLog = session;
+        logModal.show();
+        refreshJobLog(session);
+    }
+    logModalElement.addEventListener('hide.bs.modal', closeJobLog);
     function appendViewLogButton(container, job) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.className = 'btn btn-outline-secondary btn-sm view-log-btn ms-1';
+        button.className = 'btn btn-link btn-sm p-0 mt-1 view-log-btn';
         button.textContent = t('View log');
         button.addEventListener('click', function () { openJobLog(job); });
         container.append(button);
@@ -193,14 +198,7 @@
             error.textContent = job.error;
             cell.append(error);
         }
-        if (job.status === 'queued' || job.status === 'running' || job.status === 'failed' || job.status === 'skipped') {
-            const logButton = document.createElement('button');
-            logButton.type = 'button';
-            logButton.className = 'btn btn-link btn-sm p-0 mt-1';
-            logButton.textContent = t('View log');
-            logButton.addEventListener('click', function () { openJobLog(job); });
-            cell.append(logButton);
-        }
+        appendViewLogButton(cell, job);
         return cell;
     }
     function appendDeleteButton(container, job) {
@@ -274,7 +272,7 @@
         jobs.forEach(function (job) {
             active = active || job.status === 'queued' || job.status === 'running';
             const row = document.createElement('tr');
-            const created = job.created_at && job.created_at.$date ? job.created_at.$date : job.created_at;
+            const created = parseJobDate(job.created_at);
             const legacyModes = { ai: 'enriched_weekly', company_ai: 'enriched_weekly' };
             const requested = legacyModes[job.generation_mode] || job.generation_mode || 'enriched_weekly';
             const effective = legacyModes[job.effective_generation_mode] || job.effective_generation_mode || requested;
@@ -287,7 +285,7 @@
             const effectiveLanguage = job.effective_report_language || requestedLanguage;
             let language = languageName(requestedLanguage);
             if (requestedLanguage !== effectiveLanguage) language += ' \u2192 ' + languageName(effectiveLanguage);
-            [new Date(created).toLocaleString(), language, job.source_count].forEach(function (value) {
+            [created?.toLocaleString() ?? '—', language, job.source_count].forEach(function (value) {
                 const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
             });
             const generatorCell = document.createElement('td');
@@ -308,13 +306,17 @@
             row.append(buildStatusCell(job));
             const action = document.createElement('td');
             if (job.status === 'completed') {
-                action.innerHTML = '<button class="btn btn-outline-primary btn-sm me-1 preview-btn">' + t('Preview') + '</button>' +
-                    '<a class="btn btn-outline-success btn-sm" href="/reports/' + job.id + '/download">' + t('Download') + '</a>';
-                action.querySelector('.preview-btn').addEventListener('click', function () {
-                    document.getElementById('preview-frame').src = '/reports/' + job.id + '/preview';
-                    previewModal.show();
-                });
-                appendTranslateButton(action, job);
+                if (job.report_available) {
+                    action.innerHTML = '<button class="btn btn-outline-primary btn-sm me-1 preview-btn">' + t('Preview') + '</button>' +
+                        '<a class="btn btn-outline-success btn-sm" href="/reports/' + job.id + '/download">' + t('Download') + '</a>';
+                    action.querySelector('.preview-btn').addEventListener('click', function () {
+                        document.getElementById('preview-frame').src = '/reports/' + job.id + '/preview';
+                        previewModal.show();
+                    });
+                    appendTranslateButton(action, job);
+                } else {
+                    action.textContent = t('Report preview unavailable.');
+                }
                 appendDeleteButton(action, job);
             } else if (job.status === 'failed') {
                 const error = document.createElement('span');
@@ -323,10 +325,9 @@
                 error.title = job.error || t('Generation failed.');
                 error.textContent = job.error || t('Generation failed.');
                 action.append(error);
-                appendViewLogButton(action, job);
                 appendDeleteButton(action, job);
             } else if (job.status === 'cancelled') {
-                if ((job.processed_count || 0) > 0) {
+                if (job.report_available) {
                     action.innerHTML = '<button class="btn btn-outline-primary btn-sm preview-btn">' + t('Preview Partial') + '</button>';
                     action.querySelector('.preview-btn').addEventListener('click', function () {
                         document.getElementById('preview-frame').src = '/reports/' + job.id + '/preview';
@@ -343,13 +344,12 @@
             } else if (job.status === 'skipped') {
                 const skipped = document.createElement('span');
                 skipped.className = 'text-muted small me-1';
-                skipped.textContent = t('No matching CVEs; no report was generated.');
+                skipped.textContent = t('The report filters returned zero records.');
                 action.append(skipped);
-                appendViewLogButton(action, job);
                 appendDeleteButton(action, job);
             } else {
                 action.innerHTML = '<button class="btn btn-outline-danger btn-sm cancel-btn me-1">' + t('Cancel') + '</button>';
-                if ((job.processed_count || 0) > 0) {
+                if (job.report_available) {
                     action.innerHTML += '<button class="btn btn-outline-primary btn-sm preview-btn">' + t('Preview Progress') + '</button>';
                     action.querySelector('.preview-btn').addEventListener('click', function () {
                         document.getElementById('preview-frame').src = '/reports/' + job.id + '/preview';
@@ -358,7 +358,9 @@
                 } else {
                     const waiting = document.createElement('span');
                     waiting.className = 'text-muted small';
-                    waiting.textContent = t('Waiting for worker...');
+                    waiting.textContent = job.status === 'queued'
+                        ? t('Waiting for worker...')
+                        : t('Preview is available after the report finishes generating.');
                     action.append(waiting);
                 }
                 action.querySelector('.cancel-btn').addEventListener('click', function () {
@@ -380,74 +382,27 @@
         requestJson(jobsUrl).then(function (body) { renderJobs(body.data); })
             .catch(function (reason) { showMessage(reason.message, 'danger'); });
     }
-    function applyStoredReportPreferences() {
-        const storedMode = localStorage.getItem(reportModeStorageKey);
-        if (storedMode && Array.from(generationMode.options).some(function (option) { return option.value === storedMode; })) {
-            generationMode.value = storedMode;
-        }
-    }
     document.getElementById('generate-form').addEventListener('submit', function (event) {
         event.preventDefault();
         const file = document.getElementById('json-file').files[0];
         const button = document.getElementById('generate-btn');
-        const mode = document.getElementById('generation-mode').value;
-        const selected = selections();
-        if (mode === 'enriched_weekly') {
-            if (file) {
-                showMessage(t('Enriched Weekly reports require CVE source selections, not uploaded JSON.'), 'danger');
-                return;
-            }
-            if (!selected.length) {
-                showMessage(t('Enriched Weekly reports require at least one CVE source selection.'), 'danger');
-                return;
-            }
-        }
+        if (!file || button.disabled) return;
         button.disabled = true;
-        const searchPrompt = (document.getElementById('search-prompt') || {}).value || '';
-        let options;
-        if (file) {
-            const form = new FormData();
-            form.append('generation_mode', mode);
-            form.append('json_file', file);
-            if (mode === 'enriched_weekly' && searchPrompt.trim()) {
-                form.append('search_prompt', searchPrompt.trim());
-            }
-            options = { method: 'POST', body: form };
-        } else {
-            const payload = {
-                generation_mode: mode,
-                selections: selected
-            };
-            if (mode === 'enriched_weekly' && searchPrompt.trim()) {
-                payload.search_prompt = searchPrompt.trim();
-            }
-            options = {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            };
-        }
-        requestJson(jobsUrl, options)
-            .then(function (body) {
-                const text = body.status === 'running'
-                    ? t('Fixed Template report generation started.')
-                    : t('Company AI report job queued.');
-                showMessage(text, 'success');
+        const form = new FormData();
+        form.append('generation_mode', 'template');
+        form.append('json_file', file);
+        requestJson(jobsUrl, {method: 'POST', body: form})
+            .then(function () {
+                showMessage(t('Fixed Template report generation started.'), 'success');
                 loadJobs();
             })
             .catch(function (reason) { showMessage(reason.message, 'danger'); })
             .finally(function () { button.disabled = false; });
     });
-    applyStoredReportPreferences();
-    generationMode.addEventListener('change', updateLanguageField);
-    purgeSearchCacheButton.addEventListener('click', purgeSearchCache);
-    purgeEvidenceCacheButton.addEventListener('click', purgeEvidenceCache);
     translateLanguage.addEventListener('change', updateTranslateModalState);
     translateConfirmButton.addEventListener('click', function () {
         if (!selectedTranslateJob) return;
         startTranslation(selectedTranslateJob, translateLanguage.value);
     });
-    updateLanguageField();
-    updateSelectionCount();
     loadJobs();
 })();

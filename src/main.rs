@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod cron_schedule;
 mod db;
+mod https_redirect;
 mod mail;
 mod newsletter_normalizer;
 mod newsletter_statistics;
@@ -10,6 +11,7 @@ mod operations;
 mod reports;
 mod reviews;
 mod scheduler;
+mod source_categories;
 mod subscriptions;
 mod vendor_matcher;
 mod view;
@@ -261,6 +263,14 @@ async fn dispatch(State(state): State<AppState>, request: Request<Body>) -> Resp
     };
     let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let form = serde_urlencoded::from_bytes::<HashMap<String, String>>(&body).unwrap_or_default();
+    let writes_subscription = (parts.method == Method::POST && path == "/api/subscriptions")
+        || (matches!(parts.method, Method::PUT | Method::DELETE)
+            && path.starts_with("/api/subscriptions/"));
+    let _account_changes = if writes_subscription {
+        Some(auth::ACCOUNT_CHANGES.read().await)
+    } else {
+        None
+    };
     let user = auth::current_user(&state, &parts.headers).await;
     let ctx = ReqCtx {
         method: parts.method,
@@ -346,6 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let cfg = config::Config::load(&root)?;
+    let https_redirect = https_redirect::HttpsRedirect::from_config(&cfg)?;
     let client = Client::with_uri_str(&cfg.mongo_uri).await?;
     let state = AppState {
         web: client.database(&cfg.web_database),
@@ -373,6 +384,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nest_service("/static", ServeDir::new(root.join("static")))
         .fallback(any(dispatch))
         .with_state(state);
+    let app = match https_redirect {
+        Some(redirect) => redirect.apply(app),
+        None => app,
+    };
     axum::serve(listener, app).await?;
     Ok(())
 }

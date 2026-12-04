@@ -7,7 +7,21 @@ use minijinja::{
     value::{Kwargs, Value},
 };
 use serde_json::{Value as Json, json};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, LazyLock},
+};
+
+fn escape_with_line_breaks(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "<br>\n")
+}
 
 pub fn environment(root: &Path) -> Environment<'static> {
     let mut env = Environment::new();
@@ -58,6 +72,7 @@ pub fn environment(root: &Path) -> Environment<'static> {
                 "auth.get_sub_admins" => "/api/admin/sub-admins".into(),
                 "auth.get_account_users" => "/api/admin/account-users".into(),
                 "auth.get_organization_members" => "/api/organization/members".into(),
+                "auth.portal_accounts" => "/api/admin/accounts".into(),
                 "auth.change_password" => "/api/auth/password".into(),
                 "auth.update_profile" => "/api/auth/profile".into(),
                 "subscription.subscriptions" => "/subscriptions".into(),
@@ -77,15 +92,17 @@ pub fn environment(root: &Path) -> Environment<'static> {
                 "subscription.preview_subscription_report" => {
                     "/api/subscriptions/report-preview".into()
                 }
+                "subscription.preview_newsletter_email" => {
+                    "/api/subscriptions/newsletter-email-preview".into()
+                }
                 "review.reviews" => "/reviews".into(),
                 "review.get_review_documents" => format!("/api/reviews/{}", get("collection_name")),
                 "review.search_review_documents" => "/api/reviews/search".into(),
                 "review.auto_select_review_documents" => "/api/reviews/auto-select".into(),
                 "review.export_review_documents" => "/api/reviews/export-json".into(),
+                "review.send_email" => "/api/reviews/send-email".into(),
                 "report.reports" => "/reports".into(),
                 "report.get_report_jobs" => "/api/reports".into(),
-                "report.purge_report_evidence_cache" => "/api/reports/evidence-cache/purge".into(),
-                "report.purge_report_search_cache" => "/api/reports/search-cache/purge".into(),
                 "report.cancel_report_job" => format!("/api/reports/{}/cancel", get("job_id")),
                 "report.delete_report_job" => format!("/api/reports/{}", get("job_id")),
                 "report.get_report_job_logs" => format!("/api/reports/{}/logs", get("job_id")),
@@ -120,18 +137,16 @@ pub fn environment(root: &Path) -> Environment<'static> {
             })
         },
     );
-    env.add_filter("nl2br", |value: String| -> Value {
-        let escaped = value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;");
-        Value::from_safe_string(
-            escaped
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .replace('\n', "<br>\n"),
-        )
+    env.add_filter("nl2br", |value: String| {
+        Value::from_safe_string(escape_with_line_breaks(&value))
+    });
+    env.add_filter("email_note", |value: String| {
+        // Restore only attribute-free formatting tags after escaping the input.
+        static FORMATTING_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i)&lt;(/?(?:p|strong|em|b|i)|br\s*/?)&gt;").unwrap()
+        });
+        let escaped = escape_with_line_breaks(&value);
+        Value::from_safe_string(FORMATTING_TAG.replace_all(&escaped, "<$1>").into_owned())
     });
     env
 }
@@ -216,6 +231,8 @@ mod tests {
         assert!(reviews_html.contains("filter-vendor-product-file"));
         assert!(reviews_html.contains("filter-search"));
         assert!(reviews_html.contains("document-email-frame"));
+        assert!(reviews_html.contains("id=\"review-send-email-modal\""));
+        assert!(reviews_html.contains("data-send-url=\"&#x2f;api&#x2f;reviews&#x2f;send-email\""));
         assert!(!reviews_html.contains("document-json"));
         let collection_html = env
             .get_template("reviews/collection.html")
@@ -223,6 +240,7 @@ mod tests {
             .render(context.clone())
             .unwrap();
         assert!(collection_html.contains("detail-email-frame"));
+        assert!(collection_html.contains("id=\"review-send-email-modal\""));
         assert!(!collection_html.contains("detail-json"));
         let translated = env
             .render_str("{{ t('{n} per page', n=25) }}", json!({"locale":"en"}))

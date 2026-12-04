@@ -1,5 +1,6 @@
 use crate::{
-    AppState, ReqCtx, auth, db, mail, newsletter_statistics, render, reviews, vendor_matcher, view,
+    AppState, ReqCtx, auth, db, mail, newsletter_statistics, newsletters, render, vendor_matcher,
+    view,
 };
 use axum::{
     body::Bytes,
@@ -11,12 +12,15 @@ use mongodb::bson::{self, Bson, Document, doc};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const NEWSLETTER_UPDATES_ENABLED_AT: &str = "newsletter_updates_enabled_at";
+const NEWSLETTER_EMAIL_SETTINGS_PATH: &str = "newsletter_profile.email_settings";
+
 fn default_filters() -> Value {
     json!({"collections":[],"collections_mode":"selected","sources":[],"search":"","code":"","title":"","impact":"","affected":"","status":[],"severity_threshold":"","include_unknown":false,"source":"","keywords":[],"vendor_product_filter":{"enabled":false,"schema_version":1,"include_possible_matches":false,"rows":[]},"time_window":"all","start":"","end":"","source_timestamp":{},"report_scope":{}})
 }
 fn default_profile(kind: &str) -> Value {
     if kind == "newsletter" {
-        json!({"enabled":false,"filters":default_filters(),"delivery_cursor":"","cve_delivery_cutoff":"","statistic_schedule_enabled":false})
+        json!({"enabled":false,"send_updated_news":false,"filters":default_filters(),"delivery_cursor":"","cve_delivery_cutoff":"","statistic_schedule_enabled":false})
     } else {
         let mut filters = default_filters();
         filters["collections"] = json!(["cve"]);
@@ -115,13 +119,9 @@ pub(crate) fn selected_provider_names(filters: &Value, physical_collection: &str
 }
 fn report_filters(profile: &Value, physical_collection: &str) -> Value {
     let mut filters = profile["filters"].clone();
-    // Reports have no source picker. Repair empty selections saved by the old
-    // template form, and apply the same scope to preview and scheduled reports.
-    if matches!(
-        profile["generation_mode"].as_str(),
-        Some("enriched_weekly" | "ai" | "company_ai")
-    ) || (filters["collections_mode"] == "selected"
-        && selected_provider_names(&filters, physical_collection).is_empty())
+    // Repair empty selected scopes saved by older report forms.
+    if filters["collections_mode"] == "selected"
+        && selected_provider_names(&filters, physical_collection).is_empty()
     {
         filters["collections"] = json!([physical_collection]);
         filters["sources"] = json!(["cve"]);
@@ -142,6 +142,102 @@ fn merge(into: &mut Value, from: &Value) {
         }
     }
 }
+
+fn saved_email_settings(subscription: &Document) -> Option<Value> {
+    let profile = subscription.get_document("newsletter_profile").ok()?;
+    let settings = profile.get_document("email_settings").ok()?;
+    newsletters::validate_email_settings(&db::bson_json(settings))
+        .ok()
+        .flatten()
+}
+
+fn merge_email_settings(profile: &mut Value, input: Option<&Value>, subscription: &Document) {
+    // The override object is replaced as a unit, independently of the rest of
+    // the profile merge. Omitting it leaves the saved overrides in place.
+    let settings = input
+        .cloned()
+        .or_else(|| saved_email_settings(subscription));
+    if profile.is_null() && settings.is_some() {
+        *profile = json!({});
+    }
+    if let Some(profile) = profile.as_object_mut() {
+        if let Some(settings) = settings {
+            profile.insert("email_settings".into(), settings);
+        } else {
+            profile.remove("email_settings");
+        }
+    }
+}
+
+fn write_email_settings(set: &mut Document, unset: &mut Document, settings: &Value) {
+    if settings.is_null() {
+        unset.insert(NEWSLETTER_EMAIL_SETTINGS_PATH, "");
+    } else {
+        set.insert(
+            NEWSLETTER_EMAIL_SETTINGS_PATH,
+            db::json_doc(settings).expect("validated newsletter email settings"),
+        );
+    }
+}
+
+async fn save_email_settings(
+    state: &AppState,
+    scope: Document,
+    subscription: &Document,
+    input: &Value,
+) -> Response {
+    let settings = match newsletters::validate_email_settings(input) {
+        Ok(settings) => settings,
+        Err(error) => return view::error(StatusCode::BAD_REQUEST, error),
+    };
+    let mut filter = doc! {"_id":subscription["_id"].clone(),"$and":[scope]};
+    let mut set = doc! {"updated_at":bson::DateTime::now()};
+    let mut unset = doc! {};
+    if subscription.get_document("newsletter_profile").is_ok() {
+        write_email_settings(
+            &mut set,
+            &mut unset,
+            settings.as_ref().unwrap_or(&Value::Null),
+        );
+    } else {
+        filter.insert(
+            "newsletter_profile",
+            subscription
+                .get("newsletter_profile")
+                .cloned()
+                .unwrap_or(Bson::Null),
+        );
+        if let Some(settings) = settings {
+            let mut profile = default_profile("newsletter");
+            profile["email_settings"] = settings;
+            set.insert("newsletter_profile", db::json_doc(&profile).unwrap());
+        }
+    }
+    let mut update = doc! {"$set":set};
+    if !unset.is_empty() {
+        update.insert("$unset", unset);
+    }
+    match db::collection(&state.web, "sub_account")
+        .update_one(filter, update)
+        .await
+    {
+        Ok(result) if result.matched_count > 0 => {
+            view::json_response(StatusCode::OK, json!({"success":true}))
+        }
+        Ok(_) => view::error(
+            StatusCode::CONFLICT,
+            "Subscription changed while saving. Reload it and try again.",
+        ),
+        Err(error) => {
+            tracing::error!(%error, "Unable to save subscription email settings");
+            view::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Unable to save newsletter email settings.",
+            )
+        }
+    }
+}
+
 async fn profile(state: &AppState, kind: &str, input: &Value) -> Result<Value, String> {
     if !input.is_null() && !input.is_object() {
         return Err(format!(
@@ -155,8 +251,18 @@ async fn profile(state: &AppState, kind: &str, input: &Value) -> Result<Value, S
     }
     let mut profile = default_profile(kind);
     merge(&mut profile, input);
-    if kind == "newsletter" && !profile["statistic_schedule_enabled"].is_boolean() {
-        return Err("Monthly statistics schedule must be true or false.".into());
+    if kind == "newsletter" {
+        if !profile["statistic_schedule_enabled"].is_boolean() {
+            return Err("Monthly statistics schedule must be true or false.".into());
+        }
+        if !profile["send_updated_news"].is_boolean() {
+            return Err("Send updated news must be true or false.".into());
+        }
+        if let Some(settings) = profile.as_object_mut().unwrap().remove("email_settings")
+            && let Some(validated) = newsletters::validate_email_settings(&settings)?
+        {
+            profile["email_settings"] = validated;
+        }
     }
     let filters = profile["filters"].clone();
     if !filters.is_object() {
@@ -320,6 +426,7 @@ fn public(document: &Document) -> Value {
             "schedule_claim_owner",
             "statistic_schedule_claim_until",
             "statistic_schedule_claim_owner",
+            NEWSLETTER_UPDATES_ENABLED_AT,
         ] {
             obj.remove(key);
         }
@@ -348,12 +455,17 @@ fn public(document: &Document) -> Value {
             }
         }
     }
-    if let Some(obj) = value
-        .get_mut("newsletter_profile")
-        .and_then(Value::as_object_mut)
-    {
-        obj.remove("cve_delivery_cutoff");
+    if !value["newsletter_profile"].is_object() {
+        value["newsletter_profile"] = default_profile("newsletter");
     }
+    let profile = value["newsletter_profile"].as_object_mut().unwrap();
+    profile.remove("cve_delivery_cutoff");
+    let send_updates = profile.get("send_updated_news") == Some(&Value::Bool(true));
+    profile.insert("send_updated_news".into(), json!(send_updates));
+    profile.insert(
+        "email_settings".into(),
+        saved_email_settings(document).unwrap_or(Value::Null),
+    );
     value
 }
 fn subscription_organization(value: &Value) -> &str {
@@ -510,6 +622,29 @@ fn subscription_emails(document: &Document) -> Vec<String> {
     emails
 }
 
+fn newsletter_profile_variants(profile: Document) -> Vec<Document> {
+    let mut alternative = profile.clone();
+    let setting = alternative.remove("send_updated_news");
+    let mut variants = vec![profile];
+    if setting == Some(Bson::Boolean(false)) {
+        variants.push(alternative.clone());
+    }
+    // MongoDB compares embedded documents in field order. The first explicit
+    // preference on a legacy profile is appended by the dotted update.
+    alternative.insert("send_updated_news", setting.unwrap_or(Bson::Boolean(false)));
+    variants.push(alternative);
+    variants
+}
+
+fn same_newsletter_profile(left: &Document, right: &Document) -> bool {
+    left.get("newsletter_profile") == right.get("newsletter_profile")
+        || left
+            .get_document("newsletter_profile")
+            .ok()
+            .zip(right.get_document("newsletter_profile").ok())
+            .is_some_and(|(left, right)| newsletter_profile_variants(right.clone()).contains(left))
+}
+
 fn same_subscription_identity(left: &Document, right: &Document) -> bool {
     let left_organization = db::string(left, "organization");
     let right_organization = db::string(right, "organization");
@@ -520,7 +655,7 @@ fn same_subscription_identity(left: &Document, right: &Document) -> bool {
         && left_organization
             .trim()
             .eq_ignore_ascii_case(right_organization.trim())
-        && left.get("newsletter_profile") == right.get("newsletter_profile")
+        && same_newsletter_profile(left, right)
         && left.get("report_profile") == right.get("report_profile")
         && copy_recipients(&db::bson_json(left)).ok() == copy_recipients(&db::bson_json(right)).ok()
 }
@@ -539,7 +674,7 @@ fn is_default_zimbra_subscription(document: &Document) -> bool {
         document
             .get_document("newsletter_profile")
             .ok()
-            .is_some_and(|actual| actual == &expected)
+            .is_some_and(|actual| newsletter_profile_variants(expected).contains(actual))
     }) && report.is_some_and(|expected| {
         document
             .get_document("report_profile")
@@ -806,6 +941,104 @@ async fn subscription_filter(state: &AppState, ctx: &ReqCtx, id: Option<&str>) -
         }
     } else {
         Some(owner)
+    }
+}
+
+async fn newsletter_email_preview(state: &AppState, ctx: &ReqCtx) -> Response {
+    if !ctx.json.is_object() {
+        return view::error(
+            StatusCode::BAD_REQUEST,
+            "An email preview request object is required.",
+        );
+    }
+    let saved = match ctx.json.get("subscription_id") {
+        None | Some(Value::Null) => {
+            if !can_manage_subscriptions(state, ctx) && !is_self_manager(state, ctx) {
+                return view::error(StatusCode::FORBIDDEN, "Access denied.");
+            }
+            None
+        }
+        Some(value) => {
+            let Some(id) = value.as_str().filter(|id| db::object_id(id).is_some()) else {
+                return view::error(StatusCode::BAD_REQUEST, "Invalid subscription ID.");
+            };
+            let Some(filter) = subscription_filter(state, ctx, Some(id)).await else {
+                return view::error(StatusCode::FORBIDDEN, "Access denied.");
+            };
+            let subscription = match db::find_one(&state.web, "sub_account", filter).await {
+                Ok(Some(subscription)) => subscription,
+                Ok(None) => return view::error(StatusCode::NOT_FOUND, "Subscription not found."),
+                Err(error) => {
+                    tracing::error!(%error, "Unable to load subscription for newsletter preview");
+                    return view::error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unable to load the subscription for preview.",
+                    );
+                }
+            };
+            if db::bool_field(&subscription, "local_subscription")
+                && !ctx.is_top_admin(state)
+                && !owns_local_subscription(ctx, &subscription)
+            {
+                return view::error(StatusCode::FORBIDDEN, "Access denied.");
+            }
+            saved_email_settings(&subscription)
+        }
+    };
+    let settings = match ctx.json.get("email_settings") {
+        Some(input) => match newsletters::validate_email_settings(input) {
+            Ok(settings) => settings,
+            Err(error) => return view::error(StatusCode::BAD_REQUEST, error),
+        },
+        None => saved,
+    };
+    let source = match ctx.json.get("source") {
+        None | Some(Value::Null) => "nvd",
+        Some(value) => {
+            let Some(source) = value.as_str().filter(|source| !source.is_empty()) else {
+                return view::error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid newsletter preview source.",
+                );
+            };
+            match source_providers(state).await {
+                Ok(providers) if providers.iter().any(|provider| provider == source) => source,
+                Ok(_) => {
+                    return view::error(
+                        StatusCode::BAD_REQUEST,
+                        "Invalid newsletter preview source.",
+                    );
+                }
+                Err(error) => return view::error(StatusCode::SERVICE_UNAVAILABLE, &error),
+            }
+        }
+    };
+    let config = newsletters::template_config(state).await;
+    let newsletter = newsletters::normalize_with_email_settings(
+        &newsletters::email_preview_sample(source),
+        source,
+        &config,
+        settings.as_ref().unwrap_or(&Value::Null),
+    );
+    match newsletters::render_html(state, source, &newsletter) {
+        Ok(html) => {
+            let mut response = view::json_response(
+                StatusCode::OK,
+                json!({"subject":newsletter["subject"],"html":html}),
+            );
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(error) => {
+            tracing::error!(%source, %error, "Unable to render subscription email preview");
+            view::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to render the newsletter preview.",
+            )
+        }
     }
 }
 
@@ -1265,6 +1498,8 @@ async fn collection_rows(state: &AppState) -> Result<Vec<Value>, String> {
         data.push(json!({
             "name":provider,
             "source":provider,
+            "label":crate::source_categories::display_name(&provider),
+            "category":crate::source_categories::category(&provider),
             "count":count,
         }));
     }
@@ -1285,6 +1520,7 @@ fn profile_filter(filters: &Value, physical_collection: &str) -> Document {
                 "details.descriptions.value",
                 "details.summary",
                 "details.content",
+                "details.categories",
                 "details.threat_type",
                 "details.actors",
                 "details.initial_access",
@@ -1391,10 +1627,9 @@ fn profile_filter(filters: &Value, physical_collection: &str) -> Document {
     }
     if !accepted.is_empty() {
         let mut ors=accepted.iter().map(|s|Bson::Document(doc!{"severity":{"$regex":format!("^{}(?:\\s+Risk)?$",regex::escape(s)),"$options":"i"}})).collect::<Vec<_>>();
-        // Provider scope and other filters still apply; severity never excludes Wiz.
-        ors.push(Bson::Document(doc! {"source.provider":"wiz"}));
-        // The Hacker News is editorial news without a severity rating.
-        ors.push(Bson::Document(doc! {"source.provider":"the_hacker_news"}));
+        ors.push(Bson::Document(
+            doc! {"source.provider":{"$in": crate::source_categories::NEWS_PROVIDERS.to_vec()}},
+        ));
         if include_unknown {
             ors.push(Bson::Document(doc! {"severity":{"$exists":false}}));
             ors.push(Bson::Document(doc! {"severity":Bson::Null}));
@@ -1434,6 +1669,19 @@ fn profile_filter(filters: &Value, physical_collection: &str) -> Document {
         doc! {"$and":clauses}
     }
 }
+
+fn newsletter_filter(filters: &Value, physical_collection: &str) -> Document {
+    let query = profile_filter(filters, physical_collection);
+    let sources = selected_provider_names(filters, physical_collection);
+    let receives_wiz = sources.iter().any(|source| source == "wiz")
+        || (sources.is_empty() && filters["collections_mode"] != "selected");
+    if receives_wiz && !query.is_empty() {
+        doc! {"$or": [{"source.provider":"wiz"}, query]}
+    } else {
+        query
+    }
+}
+
 fn inventory_match(document: &Document, filters: &Value) -> bool {
     let inventory = &filters["vendor_product_filter"];
     if inventory["enabled"] != true {
@@ -1454,21 +1702,59 @@ async fn profile_has_collection_scope(state: &AppState, filters: &Value) -> bool
         .is_ok_and(|providers| !providers.is_empty())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NewsletterChange {
+    New,
+    RevisedAt(bson::DateTime),
+    RevisedWithoutDate,
+}
+
+impl NewsletterChange {
+    pub(crate) fn is_revision(self) -> bool {
+        self != Self::New
+    }
+}
+
+pub(crate) struct NewsletterMatch {
+    pub source: String,
+    pub selection_id: String,
+    pub document: Document,
+    pub change: NewsletterChange,
+    pub observed_at: bson::DateTime,
+    pub source_version_at: Option<bson::DateTime>,
+}
+
 pub(crate) struct ProfileMatchBatch {
-    pub items: Vec<Value>,
+    pub items: Vec<NewsletterMatch>,
     pub last_scanned_at: Option<String>,
 }
 
+fn newsletter_version(
+    document: &Document,
+    source: &str,
+) -> (NewsletterChange, Option<bson::DateTime>) {
+    let published = db::date_field(document, "published_at");
+    let updated = db::date_field(document, "updated_at");
+    let marker = document.get_str("change_type").unwrap_or("");
+    let revision_at = updated.filter(|updated| {
+        published.map_or(
+            matches!(source, "nvd" | "cve") || marker == "updated",
+            |published| *updated > published,
+        )
+    });
+    let change = match (marker, revision_at) {
+        ("new", _) => NewsletterChange::New,
+        (_, Some(date)) => NewsletterChange::RevisedAt(date),
+        ("updated", None) => NewsletterChange::RevisedWithoutDate,
+        _ => NewsletterChange::New,
+    };
+    (change, published.max(updated))
+}
+
 fn observed_at(document: &Document) -> Option<chrono::DateTime<chrono::Utc>> {
-    match document.get("observed_at") {
-        Some(Bson::DateTime(value)) => {
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(value.timestamp_millis())
-        }
-        Some(Bson::String(value)) => chrono::DateTime::parse_from_rfc3339(value)
-            .ok()
-            .map(|value| value.with_timezone(&chrono::Utc)),
-        _ => None,
-    }
+    chrono::DateTime::from_timestamp_millis(
+        db::date_field(document, "observed_at")?.timestamp_millis(),
+    )
 }
 
 /// Return the next matching newsletter records after a delivery cursor.
@@ -1481,6 +1767,7 @@ pub(crate) async fn match_profile_after(
     state: &AppState,
     profile: &Value,
     after: chrono::DateTime<chrono::Utc>,
+    updates_enabled_at: Option<bson::DateTime>,
     limit: usize,
 ) -> Result<ProfileMatchBatch, String> {
     let filters = &profile["filters"];
@@ -1510,7 +1797,7 @@ pub(crate) async fn match_profile_after(
         });
     };
 
-    let base_filter = profile_filter(filters, &state.cfg.vulnerabilities_collection);
+    let base_filter = newsletter_filter(filters, &state.cfg.vulnerabilities_collection);
     let after_filter = doc! {
         "observed_at": {
             "$gt": bson::DateTime::from_millis(after.timestamp_millis()),
@@ -1545,22 +1832,25 @@ pub(crate) async fn match_profile_after(
         }
         last_scanned_at = Some(observed.to_rfc3339());
 
-        if !inventory_match(&document, filters) {
+        let observed_at = bson::DateTime::from_millis(observed_millis);
+        let source = crate::reviews::document_source(&document);
+        let (change, source_version_at) = newsletter_version(&document, &source);
+        if change.is_revision()
+            && updates_enabled_at.is_none_or(|enabled_at| observed_at <= enabled_at)
+        {
             continue;
         }
-        let value = db::news_json(&document);
-        let source = value
-            .pointer("/source/provider")
-            .and_then(Value::as_str)
-            .filter(|source| !source.trim().is_empty())
-            .unwrap_or("unknown")
-            .to_owned();
-        items.push(json!({
-            "collection": state.cfg.vulnerabilities_collection,
-            "source_collection": source,
-            "selection_id": db::id_string(&document),
-            "document": value,
-        }));
+        if source != "wiz" && !inventory_match(&document, filters) {
+            continue;
+        }
+        items.push(NewsletterMatch {
+            source,
+            selection_id: db::id_string(&document),
+            document,
+            change,
+            observed_at,
+            source_version_at,
+        });
         if items.len() >= limit && cutoff_millis.is_none() {
             cutoff_millis = Some(observed_millis);
         }
@@ -1626,6 +1916,7 @@ fn report_preview(matches: &[Value], report: &Value) -> Value {
     let mut probable = 0;
     let mut possible = 0;
     let mut top = Vec::new();
+    let mut top_records = Vec::new();
     let mut examples = Vec::new();
     for row in matches {
         let matched = &row["vendor_product_match"];
@@ -1635,14 +1926,33 @@ fn report_preview(matches: &[Value], report: &Value) -> Value {
             Some("possible") => possible += 1,
             _ => (),
         }
-        let document = db::json_doc(&row["document"]).unwrap_or_default();
-        let cve = reviews::cve_id(&document);
-        if !cve.is_empty() && top.len() < 3 && !top.contains(&cve) {
-            top.push(cve.clone());
+        let document = &row["document"];
+        let cve_ids = crate::reports::record_cve_ids(document);
+        let cve = cve_ids.first().map(String::as_str).unwrap_or_default();
+        let title = crate::reports::record_title(document);
+        let label =
+            if !cve.is_empty() && (title.is_empty() || document["source"]["provider"] == "cve") {
+                cve
+            } else if !title.is_empty() {
+                title.as_str()
+            } else {
+                row["selection_id"].as_str().unwrap_or_default()
+            };
+        for id in cve_ids.iter().take(3) {
+            if top.len() < 3 && !top.contains(id) {
+                top.push(id.clone());
+            }
         }
-        if !cve.is_empty() && matched.is_object() && examples.len() < 3 {
+        if !label.is_empty()
+            && top_records.len() < 3
+            && !top_records.iter().any(|value| value == label)
+        {
+            top_records.push(label.to_owned());
+        }
+        if !label.is_empty() && matched.is_object() && examples.len() < 3 {
             let mut example = matched.clone();
             example["cve"] = json!(cve);
+            example["record"] = json!(label);
             examples.push(example);
         }
     }
@@ -1652,6 +1962,7 @@ fn report_preview(matches: &[Value], report: &Value) -> Value {
         "probable_count": probable,
         "possible_count": possible,
         "top_cves": top,
+        "top_records": top_records,
         "match_examples": examples,
         "vendor_product_filter_enabled": report["filters"]["vendor_product_filter"]["enabled"] == true,
     })
@@ -1702,6 +2013,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         let Some(filter) = subscription_filter(state, ctx, None).await else {
             return json_error(StatusCode::FORBIDDEN, "Access denied.");
         };
+        let administrator = ctx.user_id().filter(|_| ctx.is_top_admin(state));
         return Some(
             match db::find_sorted(
                 &state.web,
@@ -1712,10 +2024,22 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             )
             .await
             {
-                Ok(rows) => view::json_response(
-                    StatusCode::OK,
-                    json!({"data":rows.iter().map(|row| public(row)).collect::<Vec<_>>()}),
-                ),
+                Ok(rows) => {
+                    let data: Vec<_> = rows
+                        .iter()
+                        .map(|row| {
+                            let mut item = public(row);
+                            if let Some(admin_id) = administrator
+                                && let Ok(account_id) = row.get_object_id("owner_user_id")
+                                && account_id != admin_id
+                            {
+                                item["portal_account_id"] = json!(account_id.to_hex());
+                            }
+                            item
+                        })
+                        .collect();
+                    view::json_response(StatusCode::OK, json!({"data": data}))
+                }
                 Err(_) => view::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Unable to load subscriptions.",
@@ -1737,6 +2061,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         }
         let mut data = ctx.json.clone();
         let mut identifier = String::new();
+        let mut saved_send_updates = false;
         if mode == "update" {
             identifier = ctx.field("subscription_id");
             if identifier.is_empty() {
@@ -1756,16 +2081,39 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 return json_error(StatusCode::NOT_FOUND, "Subscription not found.");
             };
             let old = db::bson_json(&existing);
+            saved_send_updates = old["newsletter_profile"]["send_updated_news"] == true;
             for name in ["newsletter_profile", "report_profile"] {
-                if data.get(name).is_none() {
-                    data[name] = old.get(name).cloned().unwrap_or(Value::Null)
+                let mut saved_profile = old.get(name).cloned().unwrap_or(Value::Null);
+                match data.get_mut(name) {
+                    Some(input)
+                        if name == "newsletter_profile"
+                            && input.is_object()
+                            && saved_profile.is_object() =>
+                    {
+                        merge(&mut saved_profile, input);
+                        *input = saved_profile;
+                    }
+                    None => data[name] = saved_profile,
+                    _ => {}
                 }
             }
+            merge_email_settings(
+                &mut data["newsletter_profile"],
+                ctx.json.pointer("/newsletter_profile/email_settings"),
+                &existing,
+            );
         }
-        let newsletter = match profile(state, "newsletter", &data["newsletter_profile"]).await {
+        let mut newsletter = match profile(state, "newsletter", &data["newsletter_profile"]).await {
             Ok(v) => v,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
         };
+        if ctx
+            .json
+            .pointer("/newsletter_profile/send_updated_news")
+            .is_none()
+        {
+            newsletter["send_updated_news"] = json!(saved_send_updates);
+        }
         let report = match profile(state, "report", &data["report_profile"]).await {
             Ok(v) => v,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
@@ -1774,6 +2122,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             StatusCode::OK,
             json!({"valid":true,"mode":mode,"normalized_profiles":{"newsletter_profile":newsletter,"report_profile":report},"newsletter_profile":newsletter,"report_profile":report,"applied_defaults":[],"warnings":[],"subscription_id":identifier}),
         ));
+    }
+    if ctx.path == "/api/subscriptions/newsletter-email-preview" && ctx.method == Method::POST {
+        return Some(newsletter_email_preview(state, ctx).await);
     }
     if ctx.path == "/api/subscriptions/report-preview" && ctx.method == Method::POST {
         let report = match profile(state, "report", &ctx.json["report_profile"]).await {
@@ -1917,7 +2268,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "owner_user_id": owner_id,
                 "local_subscription": {"$ne": true},
                 "emails": emails.clone(),
-                "newsletter_profile": db::json_doc(&newsletter).unwrap_or_default(),
+                "newsletter_profile": {"$in": newsletter_profile_variants(db::json_doc(&newsletter).unwrap_or_default())},
                 "report_profile": db::json_doc(&report).unwrap_or_default(),
             };
             match db::collection(&state.web, "sub_account")
@@ -1976,7 +2327,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 );
             }
             let now = bson::DateTime::now();
-            let document = doc! {
+            let mut document = doc! {
                 "managed_by_user_id": ctx.user_id().unwrap(),
                 "local_subscription": true,
                 "username": username.trim(),
@@ -1992,6 +2343,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "created_at": now,
                 "updated_at": now,
             };
+            if newsletter["send_updated_news"] == true {
+                document.insert(NEWSLETTER_UPDATES_ENABLED_AT, now);
+            }
             return Some(
                 match db::collection(&state.web, "sub_account")
                     .insert_one(document)
@@ -2093,6 +2447,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         };
         let now = bson::DateTime::now();
         let mut document = doc! {"owner_user_id":owner_id,"managed_by_user_id":ctx.user_id().unwrap(),"username":username.trim(),"emails":emails.clone(),"email":&emails[0],"organization":organization.trim(),"delivery_mode":mode,"auto_provisioned":false,"newsletter_profile":db::json_doc(&newsletter).unwrap(),"report_profile":db::json_doc(&report).unwrap(),"created_at":now,"updated_at":now};
+        if newsletter["send_updated_news"] == true {
+            document.insert(NEWSLETTER_UPDATES_ENABLED_AT, now);
+        }
         document.insert("cc", copies.cc.clone());
         document.insert("bcc", copies.bcc.clone());
         if let Some(email) = owner_zimbra_email {
@@ -2137,7 +2494,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             return json_error(StatusCode::FORBIDDEN, "Access denied.");
         };
         let coll = db::collection(&state.web, "sub_account");
-        let Some(existing) = coll.find_one(filter).await.ok().flatten() else {
+        let Some(existing) = coll.find_one(filter.clone()).await.ok().flatten() else {
             return json_error(StatusCode::NOT_FOUND, "Subscription not found.");
         };
         let id = existing.get_object_id("_id").unwrap();
@@ -2299,6 +2656,15 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                     "Only an administrator can edit subscription identity fields.",
                 );
             }
+            let email_settings_input = ctx.json.pointer("/newsletter_profile/email_settings");
+            if let Some(settings) = email_settings_input
+                && ctx.json.as_object().is_some_and(|body| body.len() == 1)
+                && ctx.json["newsletter_profile"]
+                    .as_object()
+                    .is_some_and(|profile| profile.len() == 1)
+            {
+                return Some(save_email_settings(state, filter, &existing, settings).await);
+            }
             let owner = if local_subscription {
                 None
             } else if let Ok(owner_id) = existing.get_object_id("owner_user_id") {
@@ -2329,6 +2695,11 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             };
             let mut data = db::bson_json(&existing);
             merge(&mut data, &ctx.json);
+            merge_email_settings(
+                &mut data["newsletter_profile"],
+                email_settings_input,
+                &existing,
+            );
             if ctx.json.get("emails").is_none()
                 && let Some(email) = ctx.json.get("email").and_then(Value::as_str)
             {
@@ -2355,10 +2726,19 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 Ok(value) => value,
                 Err(error) => return json_error(StatusCode::BAD_REQUEST, &error),
             };
-            let newsletter = match profile(state, "newsletter", &data["newsletter_profile"]).await {
-                Ok(v) => v,
-                Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
-            };
+            let mut newsletter =
+                match profile(state, "newsletter", &data["newsletter_profile"]).await {
+                    Ok(v) => v,
+                    Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+                };
+            let old_newsletter = existing.get_document("newsletter_profile").ok();
+            let was_sending_updates =
+                old_newsletter.is_some_and(|profile| db::bool_field(profile, "send_updated_news"));
+            let send_updates = ctx
+                .json
+                .pointer("/newsletter_profile/send_updated_news")
+                .and_then(Value::as_bool);
+            newsletter["send_updated_news"] = json!(send_updates.unwrap_or(was_sending_updates));
             let report = match profile(state, "report", &data["report_profile"]).await {
                 Ok(v) => v,
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
@@ -2396,7 +2776,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                     "_id": {"$ne": id},
                     "local_subscription": {"$ne": true},
                     "emails": emails.clone(),
-                    "newsletter_profile": db::json_doc(&newsletter).unwrap_or_default(),
+                    "newsletter_profile": {"$in": newsletter_profile_variants(db::json_doc(&newsletter).unwrap_or_default())},
                     "report_profile": db::json_doc(&report).unwrap_or_default(),
                 };
                 match coll.find_one(duplicate_filter).await {
@@ -2415,7 +2795,61 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                     }
                 }
             }
-            let mut update = doc! {"username":username,"email":&emails[0],"emails":emails.clone(),"organization":organization,"delivery_mode":mode,"newsletter_profile":db::json_doc(&newsletter).unwrap(),"report_profile":db::json_doc(&report).unwrap(),"updated_at":bson::DateTime::now()};
+            let now = bson::DateTime::now();
+            let mut update = doc! {"username":username,"email":&emails[0],"emails":emails.clone(),"organization":organization,"delivery_mode":mode,"report_profile":db::json_doc(&report).unwrap(),"updated_at":now};
+            let mut write_filter = doc! {"_id":id,"$and":[filter]};
+            let mut unset = doc! {"team":""};
+            if old_newsletter.is_none() {
+                write_filter.insert(
+                    "newsletter_profile",
+                    existing
+                        .get("newsletter_profile")
+                        .cloned()
+                        .unwrap_or(Bson::Null),
+                );
+                update.insert("newsletter_profile", db::json_doc(&newsletter).unwrap());
+            } else if let Some(input) = ctx.json.get("newsletter_profile") {
+                // The scheduler owns the cursor and delivery status. Saving
+                // settings must not overwrite progress from a concurrent tick.
+                let settings = db::json_doc(&newsletter).unwrap();
+                for field in ["enabled", "filters", "statistic_schedule_enabled"] {
+                    if input.is_null() || input.get(field).is_some() {
+                        update.insert(
+                            format!("newsletter_profile.{field}"),
+                            settings[field].clone(),
+                        );
+                    }
+                }
+                if let Some(enabled) = send_updates {
+                    update.insert("newsletter_profile.send_updated_news", enabled);
+                }
+                if email_settings_input.is_some() {
+                    write_email_settings(&mut update, &mut unset, &newsletter["email_settings"]);
+                }
+            }
+            if let Some(enabled) = send_updates {
+                write_filter.insert(
+                    "newsletter_profile.send_updated_news",
+                    old_newsletter
+                        .and_then(|profile| profile.get("send_updated_news"))
+                        .cloned()
+                        .unwrap_or(Bson::Null),
+                );
+                write_filter.insert(
+                    NEWSLETTER_UPDATES_ENABLED_AT,
+                    existing
+                        .get(NEWSLETTER_UPDATES_ENABLED_AT)
+                        .cloned()
+                        .unwrap_or(Bson::Null),
+                );
+                if !enabled {
+                    unset.insert(NEWSLETTER_UPDATES_ENABLED_AT, "");
+                } else if !was_sending_updates
+                    || db::date_field(&existing, NEWSLETTER_UPDATES_ENABLED_AT).is_none()
+                {
+                    update.insert(NEWSLETTER_UPDATES_ENABLED_AT, now);
+                }
+            }
             update.insert("cc", copies.cc.clone());
             update.insert("bcc", copies.bcc.clone());
             if let Some(zimbra_email) = current_owner_hub_email.as_ref() {
@@ -2477,7 +2911,6 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 update.insert("username", db::string(&member, "username"));
                 update.insert("zimbra_email", zimbra_email);
             }
-            let mut unset = doc! {"team":""};
             if local_subscription {
                 update.insert("local_subscription", true);
                 update.insert("managed_by_user_id", ctx.user_id().unwrap());
@@ -2491,9 +2924,13 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             }
             return Some(
                 match coll
-                    .update_one(doc! {"_id":id}, doc! {"$set":update,"$unset":unset})
+                    .update_one(write_filter, doc! {"$set":update,"$unset":unset})
                     .await
                 {
+                    Ok(result) if result.matched_count == 0 => view::error(
+                        StatusCode::CONFLICT,
+                        "Subscription changed while saving. Reload it and try again.",
+                    ),
                     Ok(_) => {
                         let changed = ctx.json.get("username").is_some()
                             || ctx.json.get("email").is_some()
@@ -2541,6 +2978,406 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
 mod tests {
     use super::*;
     use mongodb::bson::oid::ObjectId;
+
+    #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI and no SMTP_HOST"]
+    async fn subscription_email_settings_are_scoped_and_support_partial_saves() {
+        use crate::reviews::search_tests::{report_request, test_state};
+        use axum::body::to_bytes;
+
+        assert!(std::env::var_os("SMTP_HOST").is_none());
+        let state = test_state().await;
+        let subscriptions = db::collection(&state.web, "sub_account");
+        let owner =
+            doc! {"_id":ObjectId::new(),"username":"owner@example.test","auth_source":"zimbra"};
+        let other =
+            doc! {"_id":ObjectId::new(),"username":"other@example.test","auth_source":"zimbra"};
+        let id = ObjectId::new();
+        let other_id = ObjectId::new();
+        let newsletter = doc! {
+            "enabled":true,"filters":{"sources":["nvd"]},"delivery_cursor":"2026-01-02T00:00:00Z",
+            "filters_hash":"existing-hash","send_updated_news":true,
+        };
+        let report = doc! {"enabled":true,"next_run_at":bson::DateTime::now()};
+        let opt_in = bson::DateTime::now();
+        subscriptions.insert_many([
+            doc! {"_id":id,"owner_user_id":owner["_id"].clone(),"username":"owner@example.test",
+                "emails":["owner@example.test"],"organization":"Example team",
+                "newsletter_profile":&newsletter,"report_profile":&report,
+                NEWSLETTER_UPDATES_ENABLED_AT:opt_in,
+            },
+            doc! {"_id":other_id,"owner_user_id":other["_id"].clone(),"username":"other@example.test",
+                "newsletter_profile":{"enabled":false,"email_settings":{"subject":"Other account"}},
+            },
+        ]).await.unwrap();
+        db::collection(&state.vuln, "source_catalog")
+            .insert_one(doc! {"_id":"active","providers":["nvd","cve"]})
+            .await
+            .unwrap();
+        db::collection(&state.web, "newsletter_template_config")
+            .insert_one(doc! {"_id":"newsletter_default","common":{
+                "subject":"Shared {{title}}","extra":"Shared note","footer":"Shared footer"
+            }})
+            .await
+            .unwrap();
+
+        let call = async |user: &Document, method, path: &str, body| {
+            let mut ctx = report_request(&state, method, path, body);
+            ctx.user = Some(user.clone());
+            let response = handle(&state, &ctx).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let put = format!("/api/subscriptions/{id}");
+        let preview = "/api/subscriptions/newsletter-email-preview";
+        let scoped_preview = json!({"subscription_id":id.to_hex()});
+        let (status, list) = call(&owner, Method::GET, "/api/subscriptions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let subscriptions_list = list["data"].as_array().unwrap();
+        assert_eq!(subscriptions_list.len(), 1);
+        assert_eq!(subscriptions_list[0]["id"], id.to_hex());
+        assert!(subscriptions_list[0]["newsletter_profile"]["email_settings"].is_null());
+        assert_eq!(
+            call(
+                &owner,
+                Method::POST,
+                preview,
+                json!({"subscription_id":other_id.to_hex()})
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&other, Method::POST, preview, scoped_preview.clone())
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &other,
+                Method::PUT,
+                &put,
+                json!({"newsletter_profile":{"email_settings":null}})
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &owner,
+                Method::POST,
+                preview,
+                json!({"source":"unrecognized"})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        for invalid in [
+            json!("plain text"),
+            json!({"subject":" "}),
+            json!({"subject":"Line one\nLine two"}),
+            json!({"subject":"x".repeat(181)}),
+            json!({"footer":false}),
+            json!({"unknown":"text"}),
+        ] {
+            let (status, _) = call(
+                &owner,
+                Method::PUT,
+                &put,
+                json!({"newsletter_profile":{"email_settings":invalid}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        }
+        let overrides = json!({"subject":"  Local {{title}}  ","extra":"<strong>Local note</strong>","footer":""});
+        let (status, draft) = call(
+            &owner,
+            Method::POST,
+            preview,
+            json!({
+                "subscription_id":id.to_hex(),"source":"nvd","email_settings":overrides
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(draft["subject"], "Local CVE-2026-12345");
+        let html = draft["html"].as_str().unwrap();
+        assert!(html.contains("<strong>Local note</strong>"));
+        assert!(!html.contains("Shared footer"));
+        let (status, original) = call(&owner, Method::POST, preview, scoped_preview.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(original["subject"], "Shared CVE-2026-12345");
+
+        assert_eq!(
+            call(
+                &owner,
+                Method::PUT,
+                &put,
+                json!({"newsletter_profile":{"email_settings":overrides}})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let stored = subscriptions
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap();
+        let mut profile = stored.get_document("newsletter_profile").unwrap().clone();
+        assert_eq!(
+            profile
+                .get_document("email_settings")
+                .unwrap()
+                .get_str("subject")
+                .unwrap(),
+            "Local {{title}}"
+        );
+        profile.remove("email_settings");
+        assert_eq!(profile, newsletter);
+        assert_eq!(stored.get_document("report_profile").unwrap(), &report);
+        assert_eq!(
+            stored.get_datetime(NEWSLETTER_UPDATES_ENABLED_AT).unwrap(),
+            &opt_in
+        );
+        assert_eq!(
+            call(&owner, Method::POST, preview, scoped_preview.clone()).await,
+            (StatusCode::OK, draft)
+        );
+
+        // Legacy saves keep overrides, even when the post-save notification has no test SMTP server.
+        let (status, _) = call(
+            &owner,
+            Method::PUT,
+            &put,
+            json!({"cc":["copy@example.test"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            call(&owner, Method::POST, preview, scoped_preview.clone())
+                .await
+                .1["subject"],
+            "Local CVE-2026-12345"
+        );
+
+        let status = call(&owner, Method::PUT, &put, json!({
+            "cc":[], "newsletter_profile":{"email_settings":{"footer":"Local footer","extra":""}}
+        })).await.0;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, replaced) = call(&owner, Method::POST, preview, scoped_preview.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replaced["subject"], "Shared CVE-2026-12345");
+        let html = replaced["html"].as_str().unwrap();
+        assert!(html.contains("Local footer"));
+        assert!(!html.contains("Shared note") && !html.contains("Local note"));
+
+        for reset in [json!({}), Value::Null] {
+            assert_eq!(
+                call(
+                    &owner,
+                    Method::PUT,
+                    &put,
+                    json!({"newsletter_profile":{"email_settings":reset}})
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let saved = subscriptions
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !saved
+                .get_document("newsletter_profile")
+                .unwrap()
+                .contains_key("email_settings")
+        );
+        assert_eq!(
+            call(&owner, Method::POST, preview, scoped_preview).await,
+            (StatusCode::OK, original)
+        );
+
+        let (status, _) = call(&owner, Method::POST, "/api/subscriptions", json!({
+            "local_subscription":true,"username":"Fixture newsletter","organization":"Example team",
+            "emails":["fixture@example.test"],"newsletter_profile":{"email_settings":{"footer":"Created footer"}}
+        })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let created = subscriptions
+            .find_one(doc! {"username":"Fixture newsletter"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved_email_settings(&created),
+            Some(json!({"footer":"Created footer"}))
+        );
+        state.web.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI and no SMTP_HOST"]
+    async fn newsletter_update_preference_defaults_and_preserves_delivery_state() {
+        use crate::reviews::search_tests::{report_request, test_state};
+        assert!(std::env::var_os("SMTP_HOST").is_none());
+        let state = test_state().await;
+        let subscriptions = db::collection(&state.web, "sub_account");
+        db::collection(&state.vuln, "source_catalog")
+            .insert_one(doc! {"_id":"active","providers":["nvd","cve"]})
+            .await
+            .unwrap();
+        let call = async |method, path: &str, body| {
+            let request = report_request(&state, method, path, body);
+            let response = handle(&state, &request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+
+        // The subscription is saved even when its notification SMTP is unavailable.
+        for (username, newsletter, enabled) in [
+            (
+                "default",
+                json!({"enabled":true,"filters":{"collections":["nvd","cve"]}}),
+                false,
+            ),
+            ("opted-in", json!({"send_updated_news":true}), true),
+        ] {
+            let (status, body) = call(
+                Method::POST,
+                "/api/subscriptions",
+                json!({
+                    "local_subscription":true, "username":username, "emails":["owner@example.test"],
+                    "newsletter_profile":newsletter,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let saved = subscriptions
+                .find_one(doc! {"username":username})
+                .await
+                .unwrap()
+                .unwrap();
+            let profile = saved.get_document("newsletter_profile").unwrap();
+            assert_eq!(profile.get_bool("send_updated_news").unwrap(), enabled);
+            assert_eq!(
+                saved.get_datetime(NEWSLETTER_UPDATES_ENABLED_AT).is_ok(),
+                enabled
+            );
+        }
+
+        let lookup = doc! {"username":"default"};
+        let load = async || {
+            subscriptions
+                .find_one(lookup.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let id = load().await.get_object_id("_id").unwrap().to_hex();
+        let path = format!("/api/subscriptions/{id}");
+        let cursor = "2026-01-02T00:00:00Z";
+        let success = bson::DateTime::parse_rfc3339_str(cursor).unwrap();
+        subscriptions.update_one(lookup.clone(), doc! {
+            "$unset":{"newsletter_profile.send_updated_news":""},
+            "$set":{
+                "newsletter_profile.delivery_cursor":cursor, "newsletter_profile.filters_hash":"saved-hash",
+                "newsletter_profile.last_success_at":success,
+            },
+        }).await.unwrap();
+        let public_row = async || {
+            let (status, body) = call(Method::GET, "/api/subscriptions", Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["username"] == "default")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            public_row().await["newsletter_profile"]["send_updated_news"],
+            false
+        );
+
+        let (status, _) = call(
+            Method::PUT,
+            &path,
+            json!({
+                "newsletter_profile":{"send_updated_news":"true"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(Method::POST, "/api/subscriptions/preview", json!({
+            "mode":"update","subscription_id":id,"newsletter_profile":{"send_updated_news":null},
+        })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            Method::PUT,
+            &path,
+            json!({
+                "newsletter_profile":{"send_updated_news":true},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let enabled_at = *load()
+            .await
+            .get_datetime(NEWSLETTER_UPDATES_ENABLED_AT)
+            .unwrap();
+        assert!(enabled_at > success);
+        let (status, body) = call(
+            Method::POST,
+            "/api/subscriptions/preview",
+            json!({
+                "mode":"update","subscription_id":id,"newsletter_profile":{"enabled":true},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["newsletter_profile"]["send_updated_news"], true);
+        assert_eq!(
+            body["newsletter_profile"]["filters"]["sources"],
+            json!(["nvd", "cve"])
+        );
+
+        for (settings, enabled) in [
+            (json!({"statistic_schedule_enabled":true}), true),
+            (json!({"send_updated_news":false}), false),
+        ] {
+            let (status, _) =
+                call(Method::PUT, &path, json!({"newsletter_profile":settings})).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let saved = load().await;
+            let profile = saved.get_document("newsletter_profile").unwrap();
+            assert_eq!(profile.get_bool("send_updated_news").unwrap(), enabled);
+            assert_eq!(
+                saved.get_datetime(NEWSLETTER_UPDATES_ENABLED_AT).ok(),
+                enabled.then_some(&enabled_at)
+            );
+            assert_eq!(profile.get_str("delivery_cursor").unwrap(), cursor);
+            assert_eq!(profile.get_str("filters_hash").unwrap(), "saved-hash");
+            assert_eq!(profile.get_datetime("last_success_at").unwrap(), &success);
+            let row = public_row().await;
+            assert_eq!(row["newsletter_profile"]["send_updated_news"], enabled);
+            assert!(row.get(NEWSLETTER_UPDATES_ENABLED_AT).is_none());
+        }
+        state.web.drop().await.unwrap();
+    }
 
     #[test]
     fn copy_recipients_default_empty_and_normalize_across_recipient_groups() {
@@ -2912,17 +3749,37 @@ mod tests {
     }
 
     #[test]
-    fn template_preserves_explicit_scope_and_enriched_reports_use_cve() {
+    fn both_report_modes_preserve_selected_providers_and_all_sources() {
         let mut report = default_profile("report");
-        report["filters"]["collections"] = json!(["nvd_review"]);
+        report["filters"]["collections"] = json!(["nvd_review", "wiz"]);
         assert_eq!(
             selected_provider_names(&report_filters(&report, "news"), "news"),
-            vec!["nvd"]
+            vec!["nvd", "wiz"]
         );
         report["generation_mode"] = json!("enriched_weekly");
         assert_eq!(
             selected_provider_names(&report_filters(&report, "news"), "news"),
-            vec!["cve"]
+            vec!["nvd", "wiz"]
+        );
+        report["filters"]["collections"] = json!([]);
+        report["filters"]["sources"] = json!([]);
+        report["filters"]["collections_mode"] = json!("all");
+        assert!(selected_provider_names(&report_filters(&report, "news"), "news").is_empty());
+    }
+
+    #[test]
+    fn report_preview_includes_titles_for_records_without_cves() {
+        let matches = [json!({
+            "document":{"title":"Security advisory update","source":{"provider":"wiz"}},
+            "vendor_product_match":{"confidence":"confirmed"}
+        })];
+        let preview = report_preview(&matches, &default_profile("report"));
+        assert_eq!(preview["count"], 1);
+        assert_eq!(preview["top_cves"], json!([]));
+        assert_eq!(preview["top_records"], json!(["Security advisory update"]));
+        assert_eq!(
+            preview["match_examples"][0]["record"],
+            "Security advisory update"
         );
     }
 
@@ -2942,7 +3799,7 @@ mod tests {
     fn preview_returns_real_cve_ids_counts_and_inventory_evidence() {
         let report = inventory_report();
         let documents = [
-            json!({"_id":{"$oid":"000000000000000000000001"},"code":"2026-10001","details":{"affected":[{"vendor":"Acme","product":"Widget"}]}}),
+            json!({"_id":{"$oid":"000000000000000000000001"},"code":"2026-10001","source":{"provider":"cve"},"details":{"affected":[{"vendor":"Acme","product":"Widget"}]}}),
             json!({"_id":"provider:2","cve_ids":["CVE-2026-10002"],"description":"Acme Widget has a vulnerability"}),
             json!({"_id":"provider:3","details":{"cve_id":"CVE-2026-10003","affected":[{"product":"Widget"}]}}),
         ];
@@ -3286,6 +4143,10 @@ mod tests {
             bson::DateTime::now(),
         );
         legacy.remove("auto_provisioned");
+        legacy
+            .get_document_mut("newsletter_profile")
+            .unwrap()
+            .remove("send_updated_news");
         let current = default_zimbra_subscription_document(
             &user,
             owner_id,
@@ -3295,6 +4156,7 @@ mod tests {
         assert!(is_legacy_subscription(&legacy));
         assert!(is_default_zimbra_subscription(&legacy));
         assert!(same_subscription_identity(&legacy, &current));
+        assert!(same_subscription_identity(&current, &legacy));
     }
 
     #[test]

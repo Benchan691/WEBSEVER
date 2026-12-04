@@ -132,6 +132,7 @@
         </div>
     </div>
 </div>
+{% include 'reviews/send-email.html' %}
 {% endblock %}
 {% block script %}
 <script id="page-config" type="application/json">{{ {
@@ -140,6 +141,8 @@
     'apiUrl': url_for('review.get_review_documents', collection_name=collection_name),
 }|tojson }}</script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/reviews/copy-news.js', v='20261119-1') }}"></script>
-<script src="{{ url_for('static', filename='js/reviews/collection.js', v='20261119-1') }}"></script>
+<script src="{{ url_for('static', filename='js/shared/recipient-inputs.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/send-email.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/copy-news.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/collection.js', v='20261124-1') }}"></script>
 {% endblock %}

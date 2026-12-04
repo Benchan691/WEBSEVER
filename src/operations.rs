@@ -363,26 +363,24 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
     if ctx.path == "/api/operations/newsletter-editor" && ctx.method == Method::GET {
         let config = newsletters::template_config(state).await;
         let mut rows = Vec::new();
-        for row in latest(state).await {
+        let mut samples = latest(state).await;
+        if let Ok(providers) = crate::subscriptions::source_providers(state).await {
+            for provider in providers {
+                if !samples
+                    .iter()
+                    .any(|row| row["source_collection"] == provider)
+                {
+                    samples.push(json!({"source_collection":provider,"selection_id":""}));
+                }
+            }
+        }
+        for row in samples {
             let source = row["source_collection"].as_str().unwrap_or("");
-            let fields = config
-                .pointer(&format!("/sources/{source}/fields"))
-                .cloned()
-                .unwrap_or(json!([
-                    "title",
-                    "collection",
-                    "overview",
-                    "table",
-                    "severity",
-                    "impacts",
-                    "affected",
-                    "cves",
-                    "recommendations",
-                    "references",
-                    "related_links"
-                ]));
+            let fields = crate::newsletter_normalizer::field_order(source, &config);
             let mut item = row.clone();
-            item["fields"] = fields;
+            item["label"] = json!(crate::source_categories::display_name(source));
+            item["category"] = json!(crate::source_categories::category(source));
+            item["fields"] = json!(fields);
             item["field_catalog"] = json!(field_catalog());
             rows.push(item)
         }
@@ -437,20 +435,22 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "Newsletter source document not found.",
             ));
         };
-        let record = db::news_json(&document);
-        let source = record
-            .pointer("/source/provider")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("unknown")
-            .to_owned();
-        let config = ctx.json.get("config").cloned().unwrap_or(json!({}));
-        let newsletter = newsletters::normalize(&record, &source, &config);
-        let html = state
-            .templates
-            .get_template(newsletters::template_name(&source))
-            .and_then(|t| t.render(json!({"newsletter":newsletter})))
-            .unwrap_or_default();
+        let source = reviews::document_source(&document);
+        let config = match ctx.json.get("config").filter(|config| !config.is_null()) {
+            Some(config) => config.clone(),
+            None => newsletters::template_config(state).await,
+        };
+        let newsletter = newsletters::normalize(&db::news_json(&document), &source, &config);
+        let html = match newsletters::render_html(state, &source, &newsletter) {
+            Ok(html) => html,
+            Err(error) => {
+                tracing::error!(%source, %id, %error, "Unable to render newsletter editor preview");
+                return Some(view::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to render the newsletter preview.",
+                ));
+            }
+        };
         return Some(view::json_response(
             StatusCode::OK,
             json!({"html":html,"subject":newsletter["subject"]}),
@@ -462,6 +462,106 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for a disposable database"]
+    async fn nvd_editor_preview_and_generated_email_use_the_same_saved_template() {
+        use crate::reviews::search_tests::{report_request, test_state};
+        use axum::body::to_bytes;
+        use std::sync::Arc;
+
+        let state = test_state().await;
+        let id = "nvd:2026-12345";
+        db::collection(&state.vuln, "news")
+            .insert_one(doc! {
+                "_id":id, "title":"Example NVD advisory", "severity":"High",
+                "source":{"provider":"nvd"},
+                "observed_at":bson::DateTime::now(), "published_at":"2026-11-12T06:00:00Z",
+                "details":{
+                    "description":"Example advisory description.",
+                    "reference_links":["https://example.test/reference"],
+                    "vuln_status":"Analyzed",
+                },
+            })
+            .await
+            .unwrap();
+
+        let editor = "/api/operations/newsletter-editor";
+        let preview = "/api/operations/newsletter-editor/preview";
+        let call = async |method, path: &str, payload| {
+            let ctx = report_request(&state, method, path, payload);
+            let response = handle(&state, &ctx).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+
+        let (status, form) = call(Method::GET, editor, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            form["data"]["sources"][0]["fields"],
+            json!(crate::newsletter_normalizer::default_fields("nvd"))
+        );
+        let sample = json!({"source_collection":"nvd","selection_id":id});
+        let (status, default_preview) = call(Method::POST, preview, sample.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            default_preview["subject"],
+            "Security newsletter: CVE-2026-12345"
+        );
+        assert!(
+            default_preview["html"]
+                .as_str()
+                .unwrap()
+                .contains("CVE-2026-12345</li>")
+        );
+
+        let config = json!({
+            "common":{
+                "subject":"{{source_collection}} bulletin — {{title}}",
+                "extra":"<p>Fixture <strong>editor note</strong></p>\nKeep <mark>this text</mark>",
+                "footer":"Editor footer\nSecond line",
+            },
+            "sources":{"nvd":{"fields":["references","overview","references","unknown"]}},
+        });
+        let mut unsaved = sample.clone();
+        unsaved["config"] = config.clone();
+        let (status, edited) = call(Method::POST, preview, unsaved).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(edited["subject"], "nvd bulletin — CVE-2026-12345");
+        let html = edited["html"].as_str().unwrap();
+        assert!(html.contains("<strong>editor note</strong>"));
+        assert!(html.contains("Keep &lt;mark&gt;this text&lt;/mark&gt;"));
+        assert!(html.contains("Editor footer<br>\nSecond line"));
+        assert!(html.contains("NVD Security Advisory") && html.contains("2026-11-12"));
+        assert!(html.contains("Analyzed"));
+        assert!(
+            html.find("example.test").unwrap()
+                < html.find("Example advisory description.").unwrap()
+        );
+        assert!(!html.contains("<h1>") && !html.contains("Severity:") && !html.contains("CVEs:"));
+
+        assert_eq!(call(Method::PUT, editor, config).await.0, StatusCode::OK);
+        let (status, form) = call(Method::GET, editor, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            form["data"]["sources"][0]["fields"],
+            json!(["references", "overview"])
+        );
+        let (status, saved) = call(Method::POST, preview, sample.clone()).await;
+        assert_eq!((status, saved), (StatusCode::OK, edited.clone()));
+        let response = newsletters::preview(&state, "nvd", id, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(body.as_ref(), edited["html"].as_str().unwrap().as_bytes());
+
+        let mut broken = state.clone();
+        broken.templates = Arc::new(minijinja::Environment::new());
+        let ctx = report_request(&state, Method::POST, preview, sample);
+        let response = handle(&broken, &ctx).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        state.web.drop().await.unwrap();
+    }
 
     fn utc(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)

@@ -1,0 +1,72 @@
+{% macro link_list(links) %}
+<ul style="margin:4px 0 16px;padding-left:20px;">
+    {% for link in links %}
+    <li style="margin:0 0 4px;"><a href="{{ link }}" rel="noopener noreferrer" style="color:#174da3;overflow-wrap:anywhere;word-break:break-word;">{{ link }}</a></li>
+    {% endfor %}
+</ul>
+{% endmacro %}
+<!DOCTYPE html>
+<html lang="{{ newsletter.language }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ newsletter.title }}</title>
+</head>
+<body style="margin:0;background-color:#f2f5fa;color:#162438;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f2f5fa;">
+    <tr><td align="center" style="padding:24px 12px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:680px;background-color:#fff;border:1px solid #dbe4f0;">
+            <tr><td style="background-color:#173457;color:#fff;padding:14px 24px;font-size:15px;font-weight:bold;">{{ newsletter.digest_category }}</td></tr>
+            <tr><td style="padding:20px 24px 8px;">
+                <p style="margin:0 0 14px;">{{ newsletter.labels.greeting }}</p>
+                {% if newsletter.extra %}<div style="margin:0 0 14px;">{{ newsletter.extra|email_note }}</div>{% endif %}
+
+                {% for field in newsletter.field_order %}
+                {% if field == 'title' %}
+                <h1 style="margin:0 0 8px;font-size:24px;line-height:1.25;overflow-wrap:anywhere;">{{ newsletter.title }}</h1>
+
+                {% elif field == 'collection' %}
+                <p style="margin:0 0 16px;color:#485d77;font-size:14px;font-weight:bold;">{{ newsletter.publisher }}</p>
+
+                {% elif field == 'overview' and newsletter.article_excerpt %}
+                <h2 style="margin:16px 0 6px;font-size:16px;">Summary</h2>
+                <p style="margin:0 0 16px;overflow-wrap:anywhere;word-break:break-word;">{{ newsletter.article_excerpt|nl2br }}</p>
+
+                {% elif field == 'table' and newsletter.table %}
+                <table aria-label="Article information" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 16px;border-collapse:collapse;font-size:14px;">
+                    {% for row in newsletter.table.rows %}
+                    <tr>
+                        <th scope="row" width="32%" align="left" valign="top" style="padding:7px 10px;background-color:#f1f5fb;border-bottom:1px solid #dbe4f0;color:#31465f;">{{ row[0] }}</th>
+                        <td valign="top" style="padding:7px 10px;border-bottom:1px solid #dbe4f0;overflow-wrap:anywhere;word-break:break-word;">{{ row[1] }}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+
+                {% elif field == 'cves' and newsletter.cves %}
+                <h2 style="margin:16px 0 6px;font-size:16px;">CVEs mentioned</h2>
+                <p style="margin:0 0 16px;">{{ newsletter.cves|join(', ') }}</p>
+
+                {% elif field == 'references' %}
+                {% if newsletter.article_url %}
+                <p style="margin:16px 0;"><a href="{{ newsletter.article_url }}" rel="noopener noreferrer" style="display:inline-block;padding:9px 14px;background-color:#174da3;border:1px solid #174da3;border-radius:4px;color:#fff;text-decoration:none;font-weight:bold;">Read the original article</a></p>
+                {% endif %}
+                {% set references = newsletter.references|reject('equalto', newsletter.article_url)|list %}
+                {% if references %}
+                <h2 style="margin:16px 0 6px;font-size:16px;">References</h2>
+                {{ link_list(references) }}
+                {% endif %}
+
+                {% elif field == 'related_links' and newsletter.related_links %}
+                <h2 style="margin:16px 0 6px;font-size:16px;">Related links</h2>
+                {{ link_list(newsletter.related_links) }}
+                {% endif %}
+                {% endfor %}
+            </td></tr>
+            {% if newsletter.footer %}
+            <tr><td style="padding:14px 24px;border-top:1px solid #dbe4f0;color:#485d77;font-size:13px;">{{ newsletter.footer|nl2br }}</td></tr>
+            {% endif %}
+        </table>
+    </td></tr>
+</table>
+</body>
+</html>

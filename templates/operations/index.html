@@ -181,7 +181,7 @@
                             </div>
                             <label class="form-label small fw-semibold" for="template-subject">{{ t('Subject line') }}</label>
                             <input class="form-control form-control-sm mb-1" id="template-subject" type="text" maxlength="180">
-                            <div class="form-text mb-3">{{ t('Use {{title}} or {{collection}} to insert record details.') }}</div>
+                            <div class="form-text mb-3">{{ t('Use {{title}} or {{collection}} to insert record details.') }} {{ t('NVD uses its CVE ID for {{title}} when available.') }}</div>
 
                             <label class="form-label small fw-semibold" for="template-extra">{{ t('Extra content') }}</label>
                             <textarea class="form-control form-control-sm mb-1" id="template-extra" rows="3" placeholder="{{ t('Optional welcome message or admin note') }}"></textarea>
@@ -288,5 +288,5 @@
     'resetNewsletterRecordsUrl': url_for('operations.reset_newsletter_records'),
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/operations/index.js') }}{% if failover_enabled %}?v=failover-1{% endif %}"></script>
+<script src="{{ url_for('static', filename='js/operations/index.js', v='20261204-testnews') }}"></script>
 {% endblock %}

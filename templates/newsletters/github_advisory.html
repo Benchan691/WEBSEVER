@@ -56,6 +56,7 @@
 
     <main class="body">
       <p class="greeting">{{ newsletter.labels.greeting }}</p>
+      {% if newsletter.extra %}<div class="template-extra">{{ newsletter.extra|email_note }}</div>{% endif %}
 
       <div class="badges">
         {% for value in newsletter.severity %}<span class="badge">{{ value }}</span>{% endfor %}
@@ -118,7 +119,7 @@
       </section>
       {% endif %}
     </main>
-    <footer class="footer">{{ newsletter.footer }}</footer>
+    {% if newsletter.footer %}<footer class="footer">{{ newsletter.footer|nl2br }}</footer>{% endif %}
   </div>
 </div>
 </body>

@@ -16,6 +16,14 @@ pub(super) fn enabled() -> bool {
         .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+pub(super) fn prepare_job(document: &mut Document) -> bool {
+    let durable = enabled();
+    if durable {
+        document.extend(doc! {"durable_queue":true,"worker_ready":true,"status":"queued"});
+    }
+    durable
+}
+
 pub(super) fn write_concern() -> WriteConcern {
     WriteConcern::builder()
         .w(Acknowledgment::Majority)

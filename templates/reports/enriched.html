@@ -37,8 +37,11 @@
     <table class="vulnerability-card" id="{{ card_anchor }}" cellpadding="0" cellspacing="0">
         <tr>
             <td>
-                <h3><a href="#{{ card_anchor }}">{{ row.cve_id }} | {{ row.vendor or 'Unknown vendor' }} | {{ row.product or 'Unknown product' }}</a></h3>
-                <p class="meta">{{ labels.severity }}: {{ row.severity or '' }}</p>
+                <h3><a href="#{{ card_anchor }}">{{ row.title or row.cve_id }}{% if row.vendor %} | {{ row.vendor }}{% endif %}{% if row.product %} | {{ row.product }}{% endif %}</a></h3>
+                {% if row.severity %}<p class="meta">{{ labels.severity }}: {{ row.severity }}</p>{% endif %}
+                {% if row.cve_ids and (row.cve_ids|length > 1 or row.title != row.cve_id) %}
+                <p class="meta">{{ labels.cves }}: {{ row.cve_ids|join(', ') }}</p>
+                {% endif %}
                 <p class="field"><strong>{{ labels.vulnerability_overview }}</strong><br>{{ row.what_happened|nl2br }}</p>
                 <p class="field"><strong>{{ labels.risk_and_impact }}</strong><br>{{ row.why_matters|nl2br }}</p>
                 <p class="field"><strong>{{ labels.remediation_guidance }}</strong><br>{{ row.how_to_respond|nl2br }}</p>

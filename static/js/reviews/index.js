@@ -1,5 +1,5 @@
 (function () {
-    const {exportUrl, searchUrl, autoSelectUrl, vendorProductImportUrl, vendorProductTemplateUrl, reviewSources} = JSON.parse(
+    const {exportUrl, searchUrl, autoSelectUrl, createReportUrl, reportsUrl, vendorProductImportUrl, vendorProductTemplateUrl, reviewSources} = JSON.parse(
         document.getElementById('page-config').textContent
     );
     const reviewSourcePicker = new CollectionPicker('review', {emptySelectionMeansAll: true});
@@ -23,12 +23,17 @@
     const nextPage = document.getElementById('next-page');
     const pageLabel = document.getElementById('page-label');
     const pageSize = document.getElementById('page-size');
+    const exportSelectionToggle = document.getElementById('toggle-export-selection');
+    const exportSelectionControls = document.getElementById('export-selection-controls');
     const exportButton = document.getElementById('export-btn');
     const clearSelection = document.getElementById('clear-selection-btn');
     const autoSelectCount = document.getElementById('auto-select-count');
     const autoSelectButton = document.getElementById('auto-select-btn');
     const selectedCount = document.getElementById('selected-count');
     const generateReportButton = document.getElementById('generate-report-btn');
+    const reportMode = document.getElementById('report-generation-mode');
+    const reportSearchPrompt = document.getElementById('report-search-prompt');
+    const reportSearchPromptWrap = document.getElementById('report-search-prompt-wrap');
     const vendorProductFile = document.getElementById('filter-vendor-product-file');
     const vendorProductTemplate = document.getElementById('filter-vendor-product-template');
     const vendorProductStatus = document.getElementById('filter-vendor-product-status');
@@ -45,12 +50,13 @@
     const relatedEmpty = document.getElementById('related-empty');
     const relatedTableWrap = document.getElementById('related-table-wrap');
     const relatedBody = document.getElementById('related-body');
+    const relatedExportActions = document.getElementById('related-export-actions');
+    const relatedExportHeading = document.getElementById('related-export-heading');
     const relatedSelectAll = document.getElementById('related-select-all');
     const relatedClear = document.getElementById('related-clear');
     const relatedModalElement = document.getElementById('related-modal');
     const documentModalElement = document.getElementById('document-modal');
     const selectionStorageKey = 'vulnerabilityReviewSelections';
-    let activeFilters = null;
     let currentPage = 1;
     let totalPages = 1;
     let currentBody = null;
@@ -58,6 +64,8 @@
     let restoreRelatedModalAfterDocument = false;
     let vendorProductFilter = {enabled: false, schema_version: 1, include_possible_matches: false, rows: []};
     let vendorProductImportBusy = false;
+    let reportSubmitting = false;
+    let selectingForExport = false;
 
     function getSelections() {
         try {
@@ -87,8 +95,20 @@
         selectedCount.textContent = t('{count} selected', {count: count});
         clearSelection.disabled = count === 0;
         exportButton.disabled = count === 0;
-        generateReportButton.classList.toggle('disabled', count === 0);
-        generateReportButton.setAttribute('aria-disabled', count === 0 ? 'true' : 'false');
+    }
+
+    function setExportSelectionMode(enabled) {
+        selectingForExport = enabled;
+        exportSelectionToggle.setAttribute('aria-expanded', String(enabled));
+        exportSelectionToggle.textContent = t(enabled ? 'Hide export selection' : 'Select for JSON export');
+        exportSelectionControls.classList.toggle('d-none', !enabled);
+        if (currentBody && resultsLoading.classList.contains('d-none')) {
+            renderResults(currentBody);
+        }
+    }
+
+    function updateReportButton() {
+        generateReportButton.disabled = vendorProductImportBusy || reportSubmitting;
     }
 
     function syncVisibleSelections() {
@@ -175,6 +195,7 @@
         vendorProductImportBusy = true;
         vendorProductFile.disabled = true;
         applyFilterButton.disabled = true;
+        updateReportButton();
         showVendorProductStatus(t('Validating CSV...'), 'info');
         const form = new FormData();
         form.append('file', file);
@@ -202,6 +223,7 @@
                 vendorProductImportBusy = false;
                 vendorProductFile.disabled = false;
                 applyFilterButton.disabled = false;
+                updateReportButton();
                 vendorProductFile.value = '';
             });
     }
@@ -316,7 +338,7 @@
 
     function renderHeaders() {
         resultsHead.replaceChildren();
-        addHeader(t('Select'));
+        if (selectingForExport) addHeader(t('Select'));
         addHeader(t('Source'));
         addHeader(t('Code / CVE'));
         addHeader(t('Severity'));
@@ -374,23 +396,11 @@
     }
 
     function renderRelatedModalRows(related) {
-        const keys = selectedKeys();
+        const keys = selectingForExport ? selectedKeys() : null;
         relatedBody.replaceChildren();
         related.forEach(function (relatedItem) {
             const row = document.createElement('tr');
-            const selectCell = document.createElement('td');
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.className = 'form-check-input related-selection';
-            checkbox.dataset.selectionCollection = relatedItem.collection;
-            checkbox.dataset.selectionId = relatedItem.selection_id;
-            checkbox.checked = keys.has(selectionKey(relatedItem.collection, relatedItem.selection_id));
-            checkbox.setAttribute('aria-label', t('Select related {label}', {label: relatedItem.code || relatedItem.title || relatedItem.selection_id}));
-            checkbox.addEventListener('change', function () {
-                updateSelection(relatedItem.collection, relatedItem.selection_id, checkbox.checked);
-            });
-            selectCell.append(checkbox);
-            row.append(selectCell);
+            if (keys) renderSelectCell(row, relatedItem, keys);
             addRelatedCell(row, relatedItem.collection);
 
             const codeCell = document.createElement('td');
@@ -418,7 +428,7 @@
             viewButton.addEventListener('click', function () {
                 showDocument(relatedItem.collection + ' ' + t('Document'), relatedItem, { fromRelatedModal: true });
             });
-            appendReviewActions(actionCell, viewButton, relatedItem.preview_url);
+            appendReviewActions(actionCell, viewButton, relatedItem);
             row.append(actionCell);
             relatedBody.append(row);
         });
@@ -431,6 +441,8 @@
         relatedCount.textContent = currentRelated.length === 1 ? t('{count} related record', {count: currentRelated.length}) : t('{count} related records', {count: currentRelated.length});
         relatedEmpty.classList.toggle('d-none', currentRelated.length !== 0);
         relatedTableWrap.classList.toggle('d-none', currentRelated.length === 0);
+        relatedExportActions.classList.toggle('d-none', !selectingForExport);
+        relatedExportHeading.classList.toggle('d-none', !selectingForExport);
         relatedSelectAll.disabled = currentRelated.length === 0;
         relatedClear.disabled = currentRelated.length === 0;
         renderRelatedModalRows(currentRelated);
@@ -445,7 +457,8 @@
         checkbox.dataset.selectionCollection = item.collection;
         checkbox.dataset.selectionId = item.selection_id;
         checkbox.checked = keys.has(selectionKey(item.collection, item.selection_id));
-        checkbox.setAttribute('aria-label', t('Select review document'));
+        const label = firstValue(item.document || {}, ['code', 'cve', 'title']) || item.code || item.title || item.selection_id;
+        checkbox.setAttribute('aria-label', t('Select {label} for JSON export', {label: label}));
         checkbox.addEventListener('change', function () {
             updateSelection(item.collection, item.selection_id, checkbox.checked);
         });
@@ -455,7 +468,7 @@
 
     function renderResults(body) {
         currentBody = body;
-        const keys = selectedKeys();
+        const keys = selectingForExport ? selectedKeys() : null;
         resultsBody.replaceChildren();
         renderHeaders();
         resultsTitle.textContent = t('Review Results');
@@ -463,7 +476,7 @@
         body.data.forEach(function (item) {
             const projectedDocument = item.document;
             const row = document.createElement('tr');
-            renderSelectCell(row, item, keys);
+            if (keys) renderSelectCell(row, item, keys);
             addCell(row, item.source || item.collection, 'small', true);
             addCell(
                 row,
@@ -495,7 +508,7 @@
             viewButton.addEventListener('click', function () {
                 showDocument((item.source || item.collection) + ' ' + t('Document'), item);
             });
-            appendReviewActions(actionCell, viewButton, item.preview_url);
+            appendReviewActions(actionCell, viewButton, item);
             row.append(actionCell);
             resultsBody.append(row);
         });
@@ -523,9 +536,8 @@
 
     function runSearch(page) {
         if (!ensureFilterReady()) return;
-        activeFilters = buildFilterPayload();
-        activeFilters.page = page;
-        activeFilters.page_size = Number(pageSize.value);
+        const payload = {...buildFilterPayload(), page: page, page_size: Number(pageSize.value)};
+        currentBody = null;
         resultsLoading.classList.remove('d-none');
         resultsEmpty.classList.add('d-none');
         resultsTableWrap.classList.add('d-none');
@@ -537,7 +549,7 @@
         fetch(searchUrl, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(activeFilters),
+            body: JSON.stringify(payload),
         })
             .then(function (response) { return parseJsonResponse(response, t('Unable to search review documents.')); })
             .then(renderResults)
@@ -554,6 +566,38 @@
         event.preventDefault();
         runSearch(1);
     });
+    function updateReportMode() {
+        reportSearchPromptWrap.classList.toggle('d-none', reportMode.value !== 'enriched_weekly');
+    }
+    reportMode.addEventListener('change', updateReportMode);
+    generateReportButton.addEventListener('click', async function () {
+        if (reportSubmitting || !ensureFilterReady()) return;
+        const payload = {filters: buildFilterPayload(), generation_mode: reportMode.value};
+        if (reportMode.value === 'enriched_weekly' && reportSearchPrompt.value.trim()) {
+            payload.search_prompt = reportSearchPrompt.value.trim();
+        }
+        error.classList.add('d-none');
+        statusAlert.classList.add('d-none');
+        reportSubmitting = true;
+        updateReportButton();
+        const label = generateReportButton.innerHTML;
+        generateReportButton.textContent = t('Creating report...');
+        try {
+            const response = await fetch(createReportUrl, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(payload),
+            });
+            await parseJsonResponse(response, t('Unable to create report job.'));
+            window.location.assign(reportsUrl);
+        } catch (reason) {
+            showError(reason.message);
+        } finally {
+            reportSubmitting = false;
+            generateReportButton.innerHTML = label;
+            updateReportButton();
+        }
+    });
     timeWindow.addEventListener('change', function () {
         updateCustomWindow();
         if (timeWindow.value !== 'custom') runSearch(1);
@@ -565,6 +609,7 @@
         showVendorProductStatus('', 'info');
         updateVendorProductSummary();
         updateCustomWindow();
+        updateReportMode();
         runSearch(1);
     });
     reviewSourcePicker.wire();
@@ -580,6 +625,9 @@
     nextPage.addEventListener('click', function () { runSearch(currentPage + 1); });
     pageSize.addEventListener('change', function () { runSearch(1); });
     refresh.addEventListener('click', function () { runSearch(currentPage); });
+    exportSelectionToggle.addEventListener('click', function () {
+        setExportSelectionMode(!selectingForExport);
+    });
     relatedSelectAll.addEventListener('click', function () {
         updateRelatedSelections(currentRelated, true);
     });
@@ -606,7 +654,6 @@
     autoSelectButton.addEventListener('click', function () {
         const payload = buildAutoSelectPayload();
         if (!ensureFilterReady()) return;
-        activeFilters = payload;
         if (!payload.count || payload.count < 1 || payload.count > 500) {
             showError(t('Auto-select count must be between 1 and 500.'));
             return;
@@ -658,7 +705,7 @@
     clearSelection.addEventListener('click', function () {
         localStorage.removeItem(selectionStorageKey);
         updateSelectedCount();
-        if (currentBody) renderResults(currentBody);
+        syncVisibleSelections();
     });
 
     exportButton.addEventListener('click', function () {
@@ -697,7 +744,8 @@
                 URL.revokeObjectURL(url);
                 localStorage.removeItem(selectionStorageKey);
                 updateSelectedCount();
-                if (currentBody) renderResults(currentBody);
+                setExportSelectionMode(false);
+                exportSelectionToggle.focus();
             })
             .catch(function (reason) {
                 showError(reason.message);
@@ -711,4 +759,5 @@
     updateSelectedCount();
     updateVendorProductSummary();
     updateCustomWindow();
+    updateReportMode();
 })();

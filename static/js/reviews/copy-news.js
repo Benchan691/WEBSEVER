@@ -88,14 +88,18 @@
         }
     }
 
-    window.appendReviewActions = function (cell, viewButton, previewUrl) {
-        viewButton.classList.add('me-1', 'my-1', 'text-nowrap');
-        cell.append(viewButton);
+    window.appendReviewActions = function (cell, viewButton, item) {
+        const actions = document.createElement('div');
+        actions.className = 'd-flex flex-wrap gap-1 align-items-center';
+        viewButton.classList.add('text-nowrap');
+        actions.append(viewButton);
+        cell.append(actions);
+        const previewUrl = item.preview_url;
         if (!previewUrl) return;
 
         const button = document.createElement('button');
         button.type = 'button';
-        button.className = 'btn btn-outline-secondary btn-sm my-1 text-nowrap';
+        button.className = 'btn btn-outline-secondary btn-sm text-nowrap';
         const icon = document.createElement('i');
         icon.className = 'bi bi-clipboard me-1';
         icon.setAttribute('aria-hidden', 'true');
@@ -103,7 +107,9 @@
         const status = document.createElement('div');
         status.className = 'small';
         status.setAttribute('role', 'status');
-        cell.append(button, status);
+        actions.append(button);
+        if (item.selection_id) appendReviewSendEmailAction(actions, item);
+        cell.append(status);
 
         let ready = null;
         let clearStatus;

@@ -2,7 +2,9 @@
     const {
         subscriptionsUrl,
         previewUrl,
+        newsletterEmailPreviewUrl,
         manageSubscriptionsUrl,
+        deleteAccountUrl,
         reviewsUrl,
         vendorProductImportUrl,
         vendorProductTemplateUrl,
@@ -19,10 +21,20 @@
     const modalElement = document.getElementById('subscription-modal');
     const modal = new bootstrap.Modal(modalElement);
     const newsletterCollections = new CollectionPicker('newsletter', {emptySelectionMeansAll: false});
+    const reportCollections = new CollectionPicker('report', {emptySelectionMeansAll: true});
     const rows = document.getElementById('rows');
     const message = document.getElementById('message');
+    const organizationFilter = document.getElementById('subscription-organization-filter');
+    const subscriptionSearch = document.getElementById('subscription-search');
+    const clearSubscriptionFilters = document.getElementById('clear-subscription-filters');
+    const emptySubscriptions = document.getElementById('empty');
+    const noMatchingSubscriptions = document.getElementById('no-matching-subscriptions');
     let collections = [], subscriptions = [], editingId = null, recipientLocked = false, editorLocalSubscription = false;
+    let listRequestId = 0;
     let editorDirty = false, saving = false;
+    let initialNewsletterFilters = '';
+    let initialNewsletterEmailSettings = '';
+    let initialSubscriptionPayload = '';
     let newsletterVendorProductFilter = emptyVendorProductFilter();
     let reportVendorProductFilter = emptyVendorProductFilter();
     let reportLegacyKeywords = [];
@@ -33,6 +45,22 @@
     let previewTimer = null;
     let previewAbortController = null;
     let previewRequestId = 0;
+    let newsletterEmailPreviewRequestId = 0;
+    const newsletterEmailFields = ['subject', 'extra', 'footer'].map(function (name) {
+        return {
+            name,
+            input: document.getElementById('newsletter-email-' + name),
+            inherit: document.getElementById('newsletter-email-' + name + '-inherit'),
+        };
+    });
+    const newsletterEmailPreview = {
+        source: document.getElementById('newsletter-email-preview-source'),
+        button: document.getElementById('newsletter-email-preview-btn'),
+        status: document.getElementById('newsletter-email-preview-status'),
+        panel: document.getElementById('newsletter-email-preview'),
+        subject: document.getElementById('newsletter-email-preview-subject'),
+        frame: document.getElementById('newsletter-email-preview-frame'),
+    };
 
     const severityLevels = ['Critical', 'High', 'Medium', 'Low'];
     function emptyVendorProductFilter() {
@@ -73,40 +101,45 @@
         '<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mt-2"><div class="form-check"><input id="' + prefix + '-include-possible-matches" class="form-check-input" type="checkbox" aria-describedby="' + prefix + '-include-possible-help"><label class="form-check-label small" for="' + prefix + '-include-possible-matches">' + t('Include product-only possible matches when structured vendor data is missing') + '</label><div id="' + prefix + '-include-possible-help" class="form-text">' + t('This may reduce false negatives but increases false-positive risk. Ambiguous products and known conflicting inventory vendors are suppressed.') + '</div></div><button id="' + prefix + '-vendor-product-clear" class="btn btn-outline-danger btn-sm" type="button">' + t('Clear inventory') + '</button></div>' +
         '</div></div>';
     }
-    function newsletterFilterMarkup() {
-        return '<div class="row g-2">' +
-        '<div class="col-md-6">' +
-        '<label for="newsletter-collections-toggle" class="form-label small">' + t('Sources') + '</label>' +
+    function sourcePickerMarkup(prefix) {
+        const isReport = prefix === 'report';
+        const reset = isReport
+            ? '<button type="button" class="btn btn-link btn-sm p-0 collections-action" data-action="reset">' + t('All sources') + '</button>'
+            : '<button type="button" class="btn btn-link btn-sm p-0 text-muted collections-action" data-action="clear">' + t('Clear all') + '</button>' +
+            '<button type="button" class="btn btn-link btn-sm p-0 collections-action" data-action="all">' + t('Select all') + '</button>';
+        return '<div class="col-md-6">' +
+        '<label for="' + prefix + '-collections-toggle" class="form-label small">' + t('Sources') + '</label>' +
         '<div class="dropdown w-100">' +
-        '<button id="newsletter-collections-toggle" type="button" class="form-select form-select-sm dropdown-toggle subscription-collections-toggle text-start w-100" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">' + t('No sources') + '</button>' +
-        '<div id="newsletter-collections-menu" class="dropdown-menu w-100 shadow-sm p-2">' +
-        '<input id="newsletter-collections-search" type="search" class="form-control form-control-sm mb-2" placeholder="' + t('Search sources...') + '" autocomplete="off">' +
-        '<div id="newsletter-collections-options" class="subscription-collections-options"></div>' +
+        '<button id="' + prefix + '-collections-toggle" type="button" class="form-select form-select-sm dropdown-toggle subscription-collections-toggle text-start w-100" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">' + t('No sources') + '</button>' +
+        '<div id="' + prefix + '-collections-menu" class="dropdown-menu w-100 shadow-sm p-2">' +
+        '<input id="' + prefix + '-collections-search" type="search" class="form-control form-control-sm mb-2" placeholder="' + t('Search sources...') + '" autocomplete="off">' +
+        '<div id="' + prefix + '-collections-options" class="subscription-collections-options"></div>' +
         '<div class="dropdown-divider my-2"></div>' +
-        '<div class="d-flex justify-content-between px-1">' +
-        '<button type="button" class="btn btn-link btn-sm p-0 text-muted collections-action" data-action="clear">' + t('Clear all') + '</button>' +
-        '<button type="button" class="btn btn-link btn-sm p-0 collections-action" data-action="all">' + t('Select all') + '</button>' +
-        '</div></div></div></div>' +
+        '<div class="d-flex justify-content-between px-1">' + reset + '</div></div></div></div>';
+    }
+
+    function newsletterFilterMarkup() {
+        return '<div class="row g-2">' + sourcePickerMarkup('newsletter') +
         '<div class="col-12"><label class="form-label small">' + t('Severity / status') + '</label><div class="d-flex flex-wrap gap-3">' +
         severityLevels.map(function (level) {
             return '<div class="form-check"><input id="newsletter-status-' + level + '" class="form-check-input newsletter-status-checkbox" type="checkbox" value="' + level + '"><label class="form-check-label small" for="newsletter-status-' + level + '">' + t(level) + '</label></div>';
         }).join('') +
-        '</div><div class="form-text">' + t('Leave all unchecked to match all known severities.') + '</div><div class="form-check mt-2"><input id="newsletter-include-unknown" class="form-check-input" type="checkbox"><label class="form-check-label small" for="newsletter-include-unknown">' + t('Include unknown severity') + '</label></div></div>' +
+        '</div><div class="form-text">' + t('Severity applies to security advisories. Leave all unchecked to match all known severities.') + '</div><div class="form-check mt-2"><input id="newsletter-include-unknown" class="form-check-input" type="checkbox"><label class="form-check-label small" for="newsletter-include-unknown">' + t('Include unknown severity') + '</label></div></div>' +
         vendorProductImportMarkup('newsletter', {
-            matchWarning: t('CVE vendor and product data may be incomplete. Matching can produce false positives or false negatives; only inventory-matched advisories are emailed when an inventory is saved.')
+            matchWarning: t('A saved inventory matches advisory product data and news article text. Selecting Wiz delivers all new Wiz incidents.')
         }) +
         '</div>';
     }
 
     function reportFilterMarkup() {
-        return '<div class="row g-2">' +
+        return '<div class="row g-2">' + sourcePickerMarkup('report') +
         '<div class="col-12"><label class="form-label small">' + t('Severity / status') + '</label><div class="d-flex flex-wrap gap-3">' +
         severityLevels.map(function (level) {
             return '<div class="form-check"><input id="report-status-' + level + '" class="form-check-input report-status-checkbox" type="checkbox" value="' + level + '"><label class="form-check-label small" for="report-status-' + level + '">' + t(level) + '</label></div>';
         }).join('') +
         '</div><div class="form-text">' + t('Leave all unchecked to match all known severities.') + '</div></div>' +
         vendorProductImportMarkup('report', {
-            matchWarning: t('CVE vendor and product data may be incomplete. Matching can produce false positives or false negatives; review the report preview before saving.'),
+            matchWarning: t('Review the preview to verify vendor and product matches before saving.'),
             includeLegacyWarning: true
         }) +
         '<div class="col-md-6 d-flex align-items-end"><div class="form-check mb-2"><input id="report-include-unknown" class="form-check-input" type="checkbox"><label class="form-check-label small" for="report-include-unknown">' + t('Include unknown severity') + '</label></div></div>' +
@@ -132,61 +165,19 @@
         modalMessage.textContent = text || '';
         modalMessage.className = text ? 'alert alert-' + kind : 'alert d-none';
     }
-    function markEditorDirty() {
-        if (!saving) editorDirty = true;
+    function markEditorDirty(event) {
+        if (!saving && event?.target !== newsletterEmailPreview.source) editorDirty = true;
     }
-    function recipientList(kind) {
-        return document.getElementById(kind === 'to' ? 'recipient-list' : kind + '-recipient-list');
-    }
-    function renderRecipientInputs(emails, locked, kind) {
-        kind = kind || 'to';
-        const list = recipientList(kind);
-        list.replaceChildren();
-        const values = Array.isArray(emails) && emails.length ? emails : [''];
+    const recipientInputs = Object.fromEntries(['to', 'cc', 'bcc'].map(function (kind) {
+        const list = document.getElementById(kind === 'to' ? 'recipient-list' : kind + '-recipient-list');
+        return [kind, new RecipientInputs(list, kind)];
+    }));
+    function renderRecipientInputs(emails, locked, kind = 'to') {
         const canEditRecipients = kind !== 'to' || isAdmin || editorLocalSubscription || accountHubUser;
-        values.forEach(function (email) {
-            const row = document.createElement('div');
-            row.className = 'input-group';
-            const input = document.createElement('input');
-            input.type = 'email';
-            input.className = 'form-control recipient-input recipient-input-' + kind;
-            input.placeholder = t('recipient@example.com');
-            input.value = email || '';
-            input.required = kind === 'to';
-            input.readOnly = locked || !canEditRecipients;
-            input.setAttribute('aria-label', kind === 'to' ? t('Email recipient') : kind.toUpperCase() + ' ' + t('Email recipient'));
-            row.append(input);
-            if (canEditRecipients && !locked) {
-                const remove = document.createElement('button');
-                remove.type = 'button';
-                remove.className = 'btn btn-outline-danger remove-recipient';
-                remove.innerHTML = '<i class="bi bi-dash-lg" aria-hidden="true"></i><span class="visually-hidden">' + t('Remove recipient') + '</span>';
-                remove.onclick = function () {
-                    if (list.children.length > 1 || kind !== 'to') {
-                        row.remove();
-                        updateRecipientRemoveButtons(kind);
-                    }
-                };
-                row.append(remove);
-            }
-            list.append(row);
-        });
-        updateRecipientRemoveButtons(kind);
+        recipientInputs[kind].render(emails, locked || !canEditRecipients);
     }
-    function updateRecipientRemoveButtons(kind) {
-        kind = kind || 'to';
-        const list = recipientList(kind);
-        list.querySelectorAll('.remove-recipient').forEach(function (button) {
-            button.disabled = kind === 'to' && list.children.length <= 1;
-        });
-    }
-    function recipientValues(kind) {
-        kind = kind || 'to';
-        return Array.from(recipientList(kind).querySelectorAll('.recipient-input')).map(function (input) {
-            return input.value.trim();
-        }).filter(function (value) {
-            return kind === 'to' || value.length > 0;
-        });
+    function recipientValues(kind = 'to') {
+        return recipientInputs[kind].values();
     }
     function setSendStatisticStatus(text, kind) {
         const status = document.getElementById('newsletter-send-statistic-status');
@@ -223,6 +214,90 @@
         });
     }
     function apiUrl(id, suffix) { return manageSubscriptionsUrl + '/' + encodeURIComponent(id) + (suffix || ''); }
+
+    function setNewsletterEmailFieldState(field) {
+        field.input.disabled = field.inherit.checked;
+        field.input.required = field.name === 'subject' && !field.inherit.checked;
+    }
+
+    function readNewsletterEmailSettings() {
+        const settings = {};
+        newsletterEmailFields.forEach(function (field) {
+            if (!field.inherit.checked) settings[field.name] = field.input.value;
+        });
+        return Object.keys(settings).length ? settings : null;
+    }
+
+    function setNewsletterEmailPreviewStatus(text, isError) {
+        const status = newsletterEmailPreview.status;
+        status.textContent = text;
+        status.classList.toggle('d-none', !text);
+        status.classList.toggle('text-danger', Boolean(isError));
+        status.classList.toggle('text-muted', !isError);
+    }
+
+    function clearNewsletterEmailPreview() {
+        newsletterEmailPreviewRequestId += 1;
+        newsletterEmailPreview.panel.classList.add('d-none');
+        newsletterEmailPreview.subject.textContent = '';
+        newsletterEmailPreview.frame.removeAttribute('srcdoc');
+        newsletterEmailPreview.button.disabled = false;
+        setNewsletterEmailPreviewStatus('');
+    }
+
+    function updateNewsletterEmailPreviewSources() {
+        const select = newsletterEmailPreview.source;
+        const previous = select.value;
+        const selected = newsletterCollections.selectedValues();
+        select.replaceChildren(...selected.map(function (name) {
+            const source = collections.find(function (source) { return source.name === name; });
+            return new Option(source && source.label ? source.label : name, name);
+        }));
+        if (!selected.length) select.add(new Option(t('NVD sample'), ''));
+        if (selected.includes(previous)) select.value = previous;
+        select.disabled = !selected.length;
+        clearNewsletterEmailPreview();
+    }
+
+    function setNewsletterEmailSettings(settings) {
+        document.getElementById('newsletter-email-settings').open = false;
+        newsletterEmailFields.forEach(function (field) {
+            const value = settings && settings[field.name];
+            field.inherit.checked = typeof value !== 'string';
+            field.input.value = field.inherit.checked ? '' : value;
+            setNewsletterEmailFieldState(field);
+        });
+        updateNewsletterEmailPreviewSources();
+    }
+
+    function previewNewsletterEmail() {
+        const subjectField = newsletterEmailFields[0].input;
+        if (!subjectField.reportValidity()) return;
+        clearNewsletterEmailPreview();
+        const requestId = newsletterEmailPreviewRequestId;
+        const payload = {email_settings: readNewsletterEmailSettings()};
+        if (editingId) payload.subscription_id = editingId;
+        if (newsletterEmailPreview.source.value) payload.source = newsletterEmailPreview.source.value;
+        newsletterEmailPreview.button.disabled = true;
+        setNewsletterEmailPreviewStatus(t('Previewing email...'));
+        requestJson(newsletterEmailPreviewUrl, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+        }).then(function (body) {
+            if (requestId !== newsletterEmailPreviewRequestId) return;
+            newsletterEmailPreview.subject.textContent = t('Subject: {subject}', {subject: body.subject});
+            newsletterEmailPreview.frame.srcdoc = body.html;
+            newsletterEmailPreview.panel.classList.remove('d-none');
+            setNewsletterEmailPreviewStatus('');
+        }).catch(function (error) {
+            if (requestId !== newsletterEmailPreviewRequestId) return;
+            setNewsletterEmailPreviewStatus(error.message, true);
+        }).finally(function () {
+            if (requestId === newsletterEmailPreviewRequestId) newsletterEmailPreview.button.disabled = false;
+        });
+    }
+
     function inventoryDownloadUrl(id, profile) {
         return apiUrl(id, '/vendor-products.csv') + '?profile=' + encodeURIComponent(profile);
     }
@@ -253,8 +328,8 @@
                 evidence.product
             ].filter(Boolean).join(' / ') || evidence.source || evidence.type || '—';
             const item = document.createElement('li');
-            item.textContent = t('{cve} — {confidence} vendor/product match: {vendor} / {product}. Evidence: {evidence}', {
-                cve: example.cve || '—',
+            item.textContent = t('{record} — {confidence} vendor/product match: {vendor} / {product}. Evidence: {evidence}', {
+                record: example.record || example.cve || '—',
                 confidence: confidenceLabels[example.confidence] || example.confidence || '—',
                 vendor: example.matched_vendor || '—',
                 product: example.matched_product || '—',
@@ -528,6 +603,10 @@
             return;
         }
         if (prefix === 'report') {
+            const selected = Array.isArray(filters.collections) ? filters.collections : [];
+            const initial = selected.length || filters.collections_mode === 'all' ? selected : ['cve'];
+            const available = new Set(collections.map(source => typeof source === 'string' ? source : source.name));
+            reportCollections.render(collections.concat(initial.filter(name => !available.has(name))), initial);
             const legacyKeywords = Array.isArray(filters.keywords)
                 ? filters.keywords.filter(function (item) { return typeof item === 'string' && item.trim(); })
                 : [];
@@ -555,8 +634,9 @@
                 vendor_product_filter: vendorProductFilterPayload(prefix)
             };
         }
-        filters.collections = ['cve'];
-        filters.sources = ['cve'];
+        filters.collections = reportCollections.selectedValues();
+        filters.sources = filters.collections;
+        filters.collections_mode = filters.collections.length ? 'selected' : 'all';
         filters.status = readStatusFilters(prefix);
         if (prefix === 'report') {
             filters.vendor_product_filter = vendorProductFilterPayload(prefix);
@@ -588,6 +668,34 @@
         }
         return payload;
     }
+
+    function buildSubscriptionPayload() {
+        const organization = document.getElementById('organization');
+        const payload = {
+            newsletter_profile: {
+                enabled: document.getElementById('newsletter-enabled').checked,
+                send_updated_news: document.getElementById('newsletter-send-updated-news').checked,
+                statistic_schedule_enabled: document.getElementById('newsletter-statistic-schedule-enabled').checked,
+            },
+            report_profile: buildReportProfilePayload().report_profile,
+        };
+        const newsletterFilters = readFilters('newsletter');
+        // Preserve the saved delivery scope when only other settings changed.
+        if (!editingId || JSON.stringify(newsletterFilters) !== initialNewsletterFilters) {
+            payload.newsletter_profile.filters = newsletterFilters;
+        }
+        if (organization) payload.organization = organization.value;
+        payload.cc = recipientValues('cc');
+        payload.bcc = recipientValues('bcc');
+        if (editorLocalSubscription) payload.local_subscription = true;
+        if (isAdmin || organizationDashboard || (selfManagement && (!editingId || editorLocalSubscription))) {
+            payload.username = document.getElementById('username').value;
+        }
+        if (isAdmin || organizationDashboard || accountHubUser || editorLocalSubscription || (selfManagement && !editingId)) {
+            payload.emails = recipientValues();
+        }
+        return payload;
+    }
     function refreshReportPreview() {
         const requestId = ++previewRequestId;
         if (previewAbortController) {
@@ -614,16 +722,17 @@
             signal: previewAbortController.signal
         }).then(function (body) {
             if (requestId !== previewRequestId) return;
-            const top = body.top_cves && body.top_cves.length ? body.top_cves.join(', ') : t('No example CVEs yet');
+            const examples = body.top_records || body.top_cves || [];
+            const top = examples.length ? examples.join(', ') : '—';
             const summary = body.vendor_product_filter_enabled
-                ? t('{count} CVE(s) matched the inventory. Vendor/product match confidence: {confirmed} confirmed, {probable} probable, {possible} possible. Top examples: {top}.', {
+                ? t('{count} records matched the inventory. Vendor/product match confidence: {confirmed} confirmed, {probable} probable, {possible} possible. Examples: {top}.', {
                     count: body.count || 0,
                     confirmed: body.confirmed_count || 0,
                     probable: body.probable_count || 0,
                     possible: body.possible_count || 0,
                     top: top
                 })
-                : t('{count} matching CVE(s). Top examples: {top}.', {count: body.count || 0, top: top});
+                : t('{count} matching records. Examples: {top}.', {count: body.count || 0, top: top});
             setReportPreview(
                 summary,
                 body.count ? 'info' : 'warning',
@@ -691,7 +800,12 @@
         }
         const newsletter = subscription && subscription.newsletter_profile ? subscription.newsletter_profile : {enabled:false,filters:{}};
         const report = subscription && subscription.report_profile ? subscription.report_profile : {enabled:false,filters:{},generation_mode:'template',report_language:'en'};
-        document.getElementById('newsletter-enabled').checked = newsletter.enabled; setFilters('newsletter', newsletter.filters);
+        document.getElementById('newsletter-enabled').checked = newsletter.enabled;
+        setFilters('newsletter', newsletter.filters);
+        initialNewsletterFilters = JSON.stringify(readFilters('newsletter'));
+        setNewsletterEmailSettings(newsletter.email_settings);
+        initialNewsletterEmailSettings = JSON.stringify(readNewsletterEmailSettings());
+        document.getElementById('newsletter-send-updated-news').checked = newsletter.send_updated_news === true;
         document.getElementById('newsletter-statistic-schedule-enabled').checked = newsletter.statistic_schedule_enabled === true;
         document.getElementById('report-enabled').checked = report.enabled; setFilters('report', report.filters);
         setVendorProductImportBusy(false);
@@ -704,6 +818,7 @@
         setSendStatisticStatus('', '');
         updateNewsletterSendStatisticVisibility();
         updateReportSearchPromptVisibility();
+        initialSubscriptionPayload = JSON.stringify(buildSubscriptionPayload());
         refreshReportPreview();
         modal.show();
     }
@@ -726,14 +841,83 @@
         }
         return '';
     }
-    function renderSubscriptionRows() {
-        rows.replaceChildren(); document.getElementById('empty').classList.toggle('d-none', subscriptions.length !== 0);
-        subscriptions.forEach(function (item) {
+    function listedOrganization(item) {
+        const organization = typeof item.organization === 'string' ? item.organization.trim() : '';
+        const nested = organizationDashboard ? item.subscription?.organization : '';
+        return organization || (typeof nested === 'string' ? nested.trim() : '');
+    }
+    function listedRecipientEmails(item) {
+        if (organizationDashboard) {
+            const subscription = item.subscription;
+            const emails = subscription?.id && Array.isArray(subscription.emails)
+                ? subscription.emails.filter(Boolean)
+                : [];
+            return emails.length ? emails : [item.zimbra_email].filter(Boolean);
+        }
+        const emails = Array.isArray(item.emails) && item.emails.length ? item.emails : [item.email];
+        return emails.filter(Boolean);
+    }
+    function normalizeFilterText(value) {
+        return typeof value === 'string' ? value.trim().toLowerCase() : '';
+    }
+    function organizationKey(name) {
+        return 'organization:' + normalizeFilterText(name);
+    }
+    function updateOrganizationOptions() {
+        const selected = organizationFilter.value;
+        const organizations = new Map();
+        for (const item of subscriptions) {
+            const name = listedOrganization(item);
+            const key = organizationKey(name);
+            if (!organizations.has(key)) organizations.set(key, name);
+        }
+        const blank = organizationKey('');
+        const hasBlank = organizations.delete(blank);
+        const options = [...organizations.entries()]
+            .sort((left, right) => left[1].localeCompare(right[1]))
+            .map(([key, name]) => new Option(name, key));
+        if (hasBlank) options.push(new Option(t('Unassigned organization'), blank));
+        organizationFilter.replaceChildren(new Option(t('All organizations'), ''), ...options);
+        organizationFilter.value = organizations.has(selected) || (selected === blank && hasBlank) ? selected : '';
+    }
+    function matchesSubscription(item, selected, keyword) {
+        const organization = listedOrganization(item);
+        if (selected && organizationKey(organization) !== selected) return false;
+        if (!keyword) return true;
+        const fields = [organization, item.username, ...listedRecipientEmails(item)];
+        if (!organizationDashboard) {
+            for (const kind of ['cc', 'bcc']) {
+                if (Array.isArray(item[kind])) fields.push(...item[kind]);
+            }
+        }
+        return fields.some(value => normalizeFilterText(value).includes(keyword));
+    }
+    function deleteButton(label, confirmation, url, success) {
+        const remove = document.createElement('button');
+        remove.className = 'btn btn-outline-danger btn-sm';
+        remove.type = 'button';
+        remove.textContent = label;
+        remove.onclick = async function () {
+            if (!window.confirm(confirmation)) return;
+            remove.disabled = true;
+            try {
+                await requestJson(url, {method: 'DELETE'});
+                showMessage(success, 'success');
+                await load();
+            } catch (error) {
+                showMessage(error.message, 'danger');
+            } finally {
+                remove.disabled = false;
+            }
+        };
+        return remove;
+    }
+    function renderSubscriptionRows(items) {
+        items.forEach(function (item) {
             const tr = document.createElement('tr');
             tr.innerHTML = '<td><strong></strong><div class="text-muted small recipients"></div><div class="text-muted small organization"></div></td><td></td><td></td><td></td>';
-            const emails = Array.isArray(item.emails) && item.emails.length ? item.emails : [item.email];
             tr.children[0].querySelector('strong').textContent = item.username || t('Unnamed user');
-            tr.children[0].querySelector('.recipients').textContent = emails.filter(Boolean).join(', ');
+            tr.children[0].querySelector('.recipients').textContent = listedRecipientEmails(item).join(', ');
             ['cc', 'bcc'].forEach(function (kind) {
                 if (!Array.isArray(item[kind]) || !item[kind].length) return;
                 const line = document.createElement('div');
@@ -741,7 +925,7 @@
                 line.textContent = kind.toUpperCase() + ': ' + item[kind].join(', ');
                 tr.children[0].append(line);
             });
-            tr.children[0].querySelector('.organization').textContent = item.organization || '';
+            tr.children[0].querySelector('.organization').textContent = listedOrganization(item);
             if (item.newsletter_profile.enabled) {
                 const newsletterFilters = item.newsletter_profile.filters || {};
                 const selectedSources = Array.isArray(newsletterFilters.collections) ? newsletterFilters.collections : [];
@@ -792,25 +976,19 @@
             const actions = document.createElement('div'); actions.className = 'd-flex flex-wrap gap-1';
             actions.innerHTML = '<button class="btn btn-outline-primary btn-sm edit" type="button">' + t('Edit') + '</button>';
             actions.querySelector('.edit').onclick = function () { openEditor(item); };
-            if (selfManagement && !item.auto_provisioned) {
-                const remove = document.createElement('button');
-                remove.className = 'btn btn-outline-danger btn-sm';
-                remove.type = 'button';
-                remove.textContent = t('Delete');
-                remove.onclick = function () {
-                    if (!window.confirm(t('Delete subscription?'))) return;
-                    remove.disabled = true;
-                    requestJson(apiUrl(item.id), {method: 'DELETE'})
-                        .then(function () {
-                            showMessage(t('Subscription deleted.'), 'success');
-                            return load();
-                        })
-                        .catch(function (error) {
-                            remove.disabled = false;
-                            showMessage(error.message, 'danger');
-                        });
-                };
-                actions.append(remove);
+            const username = item.username || t('Unnamed user');
+            if ((deleteAccountUrl || selfManagement) && !item.auto_provisioned) {
+                actions.append(deleteButton(
+                    t('Delete subscription'), t('Delete subscription for {username}?', {username}),
+                    apiUrl(item.id), t('Subscription deleted.'),
+                ));
+            }
+            if (deleteAccountUrl && item.portal_account_id) {
+                actions.append(deleteButton(
+                    t('Delete account'),
+                    t('Delete the Portal account for {username} and all its subscriptions? Signing in with Zimbra again can create a new account.', {username}),
+                    deleteAccountUrl + '/' + encodeURIComponent(item.portal_account_id), t('Account and subscriptions deleted.'),
+                ));
             }
             tr.children[3].append(actions); rows.append(tr);
         });
@@ -830,19 +1008,16 @@
             ? t('Enabled · cron {expression} HKT', {expression: profile.cron_expression || '0 9 * * 1'})
             : t('Enabled');
     }
-    function renderOrganizationRows() {
-        rows.replaceChildren(); document.getElementById('empty').classList.toggle('d-none', subscriptions.length !== 0);
-        subscriptions.forEach(function (item) {
+    function renderOrganizationRows(items) {
+        items.forEach(function (item) {
             const tr = document.createElement('tr');
-            tr.innerHTML = '<td><strong></strong><div class="text-muted small email"></div><div class="text-muted small role"></div></td><td></td><td></td><td></td><td></td>';
+            tr.innerHTML = '<td><strong></strong><div class="text-muted small email"></div><div class="text-muted small organization"></div><div class="text-muted small role"></div></td><td></td><td></td><td></td><td></td>';
             const subscription = item.subscription && item.subscription.id ? item.subscription : null;
             const localSubscription = item.local_subscription === true;
             tr.children[0].querySelector('strong').textContent = item.username || t('Unnamed user');
-            const localEmails = subscription && Array.isArray(subscription.emails)
-                ? subscription.emails.filter(Boolean).join(', ')
-                : '';
-            tr.children[0].querySelector('.email').textContent = localEmails
-                || item.zimbra_email || t('Zimbra email unavailable');
+            tr.children[0].querySelector('.email').textContent = listedRecipientEmails(item).join(', ')
+                || t('Zimbra email unavailable');
+            tr.children[0].querySelector('.organization').textContent = listedOrganization(item);
             tr.children[0].querySelector('.role').textContent = localSubscription
                 ? t('Local subscription')
                 : (item.organization_admin ? t('Organization administrator') : t('Organization member'));
@@ -865,21 +1040,11 @@
                         recipientLocked: false
                     }));
                 };
-                const remove = document.createElement('button'); remove.className = 'btn btn-outline-danger btn-sm'; remove.type = 'button'; remove.textContent = t('Delete');
-                remove.onclick = function () {
-                    const username = item.username || subscription.username || '';
-                    if (!window.confirm(t('Delete subscription for {username}?', {username: username}))) return;
-                    remove.disabled = true;
-                    requestJson(apiUrl(subscription.id), {method: 'DELETE'})
-                        .then(function () {
-                            showMessage(t('Subscription deleted.'), 'success');
-                            return load();
-                        })
-                        .catch(function (error) {
-                            remove.disabled = false;
-                            showMessage(error.message, 'danger');
-                        });
-                };
+                const username = item.username || subscription.username || t('Unnamed user');
+                const remove = deleteButton(
+                    t('Delete subscription'), t('Delete subscription for {username}?', {username}),
+                    apiUrl(subscription.id), t('Subscription deleted.'),
+                );
                 actions.append(edit, remove);
             } else if (subscription) {
                 const edit = document.createElement('button'); edit.className = 'btn btn-outline-primary btn-sm'; edit.type = 'button'; edit.textContent = t('Edit');
@@ -908,13 +1073,44 @@
         });
     }
     function renderRows() {
+        const selected = organizationFilter.value;
+        const keyword = normalizeFilterText(subscriptionSearch.value);
+        const visible = selected || keyword
+            ? subscriptions.filter(item => matchesSubscription(item, selected, keyword))
+            : subscriptions;
+        rows.replaceChildren();
+        emptySubscriptions.classList.toggle('d-none', subscriptions.length !== 0);
+        noMatchingSubscriptions.classList.toggle('d-none', subscriptions.length === 0 || visible.length !== 0);
+        clearSubscriptionFilters.disabled = !selected && !subscriptionSearch.value;
         if (organizationDashboard) {
-            renderOrganizationRows();
+            renderOrganizationRows(visible);
         } else {
-            renderSubscriptionRows();
+            renderSubscriptionRows(visible);
         }
     }
-    function load() { return requestJson(subscriptionsUrl).then(function(body){subscriptions=body.data || [];renderRows();}).catch(function(e){showMessage(e.message,'danger');}).finally(function(){document.getElementById('loading').classList.add('d-none');}); }
+    function load() {
+        const requestId = ++listRequestId;
+        return requestJson(subscriptionsUrl).then(function (body) {
+            if (requestId !== listRequestId) return;
+            subscriptions = body.data || [];
+            updateOrganizationOptions();
+            organizationFilter.disabled = false;
+            subscriptionSearch.disabled = false;
+            renderRows();
+        }).catch(function (error) {
+            if (requestId === listRequestId) showMessage(error.message, 'danger');
+        }).finally(function () {
+            if (requestId === listRequestId) document.getElementById('loading').classList.add('d-none');
+        });
+    }
+    organizationFilter.addEventListener('change', renderRows);
+    subscriptionSearch.addEventListener('input', renderRows);
+    clearSubscriptionFilters.addEventListener('click', function () {
+        organizationFilter.value = '';
+        subscriptionSearch.value = '';
+        renderRows();
+        subscriptionSearch.focus();
+    });
     const subscriptionForm = document.getElementById('subscription-form');
     subscriptionForm.addEventListener('input', markEditorDirty);
     subscriptionForm.addEventListener('change', markEditorDirty);
@@ -931,8 +1127,27 @@
     modalElement.addEventListener('hidden.bs.modal', function () {
         editorDirty = false;
         saving = false;
+        clearNewsletterEmailPreview();
     });
     newsletterCollections.wire();
+    reportCollections.wire();
+    document.getElementById('newsletter-collections-options').addEventListener('change', updateNewsletterEmailPreviewSources);
+    document.getElementById('newsletter-collections-menu').addEventListener('click', function (event) {
+        if (event.target.closest('.collections-action')) updateNewsletterEmailPreviewSources();
+    });
+    newsletterEmailFields.forEach(function (field) {
+        field.inherit.addEventListener('change', function () {
+            setNewsletterEmailFieldState(field);
+            clearNewsletterEmailPreview();
+        });
+        field.input.addEventListener('input', clearNewsletterEmailPreview);
+    });
+    newsletterEmailPreview.source.addEventListener('change', clearNewsletterEmailPreview);
+    newsletterEmailPreview.button.addEventListener('click', previewNewsletterEmail);
+    document.getElementById('report-collections-options').addEventListener('change', scheduleReportPreview);
+    document.getElementById('report-collections-menu').addEventListener('click', function (event) {
+        if (event.target.closest('.collections-action')) scheduleReportPreview();
+    });
     document.getElementById('report-time-window').addEventListener('change', function () { toggleCustomWindow('report'); });
     ['newsletter', 'report'].forEach(function (prefix) {
         document.getElementById(prefix + '-vendor-product-file').addEventListener('change', function (event) {
@@ -972,7 +1187,7 @@
             const values = recipientValues(kind);
             values.push('');
             renderRecipientInputs(values, kind === 'to' && recipientLocked, kind);
-            recipientList(kind).lastElementChild.querySelector('input').focus();
+            recipientInputs[kind].list.lastElementChild.querySelector('input').focus();
         };
     });
     document.getElementById('newsletter-send-statistic').addEventListener('click', function () {
@@ -1000,26 +1215,15 @@
             return;
         }
         showModalMessage('', '');
-        const password = '';
-        const organization = document.getElementById('organization');
-        const payload = {
-            newsletter_profile:{
-                enabled:document.getElementById('newsletter-enabled').checked,
-                filters:readFilters('newsletter'),
-                statistic_schedule_enabled:document.getElementById('newsletter-statistic-schedule-enabled').checked
-            },
-            report_profile: buildReportProfilePayload().report_profile };
-        if (organization) payload.organization = organization.value;
-        payload.cc = recipientValues('cc');
-        payload.bcc = recipientValues('bcc');
-        if (editorLocalSubscription) payload.local_subscription = true;
-        if (isAdmin || organizationDashboard || (selfManagement && (!editingId || editorLocalSubscription))) {
-            payload.username = document.getElementById('username').value;
-        }
-        if (isAdmin || organizationDashboard || accountHubUser || editorLocalSubscription || (selfManagement && !editingId)) {
-            payload.emails = recipientValues();
+        let payload = buildSubscriptionPayload();
+        const emailSettings = readNewsletterEmailSettings();
+        const emailSettingsChanged = JSON.stringify(emailSettings) !== initialNewsletterEmailSettings;
+        if (editingId && emailSettingsChanged && JSON.stringify(payload) === initialSubscriptionPayload) {
+            payload = {newsletter_profile: {email_settings: emailSettings}};
+        } else if (!editingId || emailSettingsChanged) {
+            payload.newsletter_profile.email_settings = emailSettings;
         }
         requestJson(editingId ? apiUrl(editingId) : manageSubscriptionsUrl, {method:editingId?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(){editorDirty=false;saving=true;modal.hide();showMessage(t('Subscription saved.'),'success');return load();}).catch(function(e){saving=false;showModalMessage(e.message,'danger');});
     };
-    requestJson(reviewsUrl).then(function(body){collections=body.data.map(function(item){return item.name;});return load();}).catch(function(e){showMessage(e.message,'danger');});
+    requestJson(reviewsUrl).then(function(body){collections=body.data;return load();}).catch(function(e){showMessage(e.message,'danger');});
 })();

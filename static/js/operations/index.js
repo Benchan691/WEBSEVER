@@ -336,23 +336,32 @@
     function renderSourceList() {
         const list = document.getElementById('template-source-list');
         list.replaceChildren();
-        (editorState.data.sources || []).forEach(function (row) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'template-source-item' + (row.source_collection === editorState.currentSource ? ' is-active' : '');
-            button.innerHTML =
-                '<span class="template-source-dot"><i class="bi bi-collection"></i></span>' +
-                '<span class="flex-grow-1 text-start"><span class="d-block fw-semibold">' + escapeHtml(row.source_collection) + '</span>' +
-                '<span class="small text-muted">' + (row.selection_id ? t('{count} fields selected', {count: row.fields.length}) : t('No recent record')) + '</span></span>' +
-                '<i class="bi bi-chevron-right small text-muted"></i>';
-            button.addEventListener('click', function () {
-                editorState.currentSource = row.source_collection;
-                renderSourceList();
-                renderFieldEditor();
-                updatePreview();
-            });
-            list.appendChild(button);
-        });
+        const groups = [['advisory', 'Security advisories'], ['news', 'Cybersecurity news']];
+        for (const [category, title] of groups) {
+            const rows = (editorState.data.sources || []).filter(row => (row.category || 'advisory') === category);
+            if (!rows.length) continue;
+            const heading = document.createElement('h3');
+            heading.className = 'small fw-semibold text-muted mb-0 mt-2';
+            heading.textContent = t(title);
+            list.append(heading);
+            for (const row of rows) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'template-source-item' + (row.source_collection === editorState.currentSource ? ' is-active' : '');
+                button.innerHTML =
+                    '<span class="template-source-dot"><i class="bi bi-collection"></i></span>' +
+                    '<span class="flex-grow-1 text-start"><span class="d-block fw-semibold">' + escapeHtml(row.label || row.source_collection) + '</span>' +
+                    '<span class="small text-muted">' + (row.selection_id ? t('{count} fields selected', {count: row.fields.length}) : t('No recent record')) + '</span></span>' +
+                    '<i class="bi bi-chevron-right small text-muted"></i>';
+                button.addEventListener('click', function () {
+                    editorState.currentSource = row.source_collection;
+                    renderSourceList();
+                    renderFieldEditor();
+                    updatePreview();
+                });
+                list.append(button);
+            }
+        }
     }
 
     function renderFieldEditor() {
@@ -362,7 +371,7 @@
         available.replaceChildren();
         selected.replaceChildren();
         if (!row) return;
-        document.getElementById('template-source-title').textContent = row.source_collection;
+        document.getElementById('template-source-title').textContent = row.label || row.source_collection;
         document.getElementById('template-source-meta').textContent = row.source_timestamp
             ? t('Previewing newest record from {time}', {time: formatTime(row.source_timestamp)})
             : t('There is no recent record for this source yet.');
@@ -434,19 +443,20 @@
     }
 
     function updatePreview() {
+        const token = ++editorState.previewToken;
         const row = currentRow();
         const frame = document.getElementById('template-editor-preview');
         const empty = document.getElementById('template-preview-empty');
         const subject = document.getElementById('template-preview-subject');
         if (!row || !row.selection_id) {
             frame.classList.add('d-none');
+            frame.removeAttribute('srcdoc');
             empty.classList.remove('d-none');
             subject.textContent = '';
             return;
         }
         frame.classList.remove('d-none');
         empty.classList.add('d-none');
-        const token = ++editorState.previewToken;
         requestJson(pageConfig.editorPreviewUrl, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -460,7 +470,10 @@
             frame.srcdoc = body.html || '';
             subject.textContent = body.subject ? t('Subject: {subject}', {subject: body.subject}) : '';
         }).catch(function (error) {
-            if (token === editorState.previewToken) showMessage(error.message || t('Unable to render generated newsletter.'), 'danger');
+            if (token !== editorState.previewToken) return;
+            frame.removeAttribute('srcdoc');
+            subject.textContent = '';
+            showMessage(error.message || t('Unable to render generated newsletter.'), 'danger');
         });
     }
 

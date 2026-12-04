@@ -1,4 +1,4 @@
-use crate::{AppState, db, mail, subscriptions};
+use crate::{AppState, auth, db, mail, subscriptions};
 use chrono::{DateTime, Datelike, FixedOffset, TimeZone, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{self, Bson, Document, doc, oid::ObjectId};
@@ -56,10 +56,8 @@ fn source_name(source: &str) -> String {
         "paloalto" => "Palo Alto Networks",
         "qianxin" => "QiAnXin",
         "splunk" => "Splunk",
-        "the_hacker_news" => "The Hacker News",
-        "wiz" => "Wiz Cloud Threat Landscape",
         "zimbra" => "Zimbra",
-        _ => source,
+        _ => crate::source_categories::display_name(source),
     }
     .to_owned()
 }
@@ -301,8 +299,9 @@ async fn deliver(
         {
             continue;
         }
+        let _account_changes = auth::ACCOUNT_CHANGES.read().await;
         let renewed = db::collection(&state.web, "sub_account").update_one(
-            doc! {"_id": id, "statistic_schedule_claim_owner": owner},
+            doc! {"_id": id, "statistic_schedule_claim_owner": owner, "newsletter_profile.enabled": true},
             doc! {"$set": {"statistic_schedule_claim_until": bson::DateTime::from_millis((Utc::now() + chrono::Duration::minutes(10)).timestamp_millis())}},
         ).await.map_err(|error| format!("Unable to renew monthly statistics delivery: {error}"))?;
         if renewed.matched_count == 0 {
@@ -567,6 +566,7 @@ mod tests {
             period.start.timestamp_millis(),
         );
         unified_delivery.insert("source_provider", "msrc");
+        unified_delivery.insert("is_update", true);
         db::collection(&database, "newsletter_deliveries")
             .insert_many([
                 unified_delivery,

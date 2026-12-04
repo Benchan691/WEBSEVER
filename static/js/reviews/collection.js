@@ -112,7 +112,7 @@
             button.type = 'button';
             button.dataset.index = index;
             button.innerHTML = '<i class="bi bi-eye me-1"></i>' + t('View');
-            appendReviewActions(action, button, item.preview_url);
+            appendReviewActions(action, button, item);
             tr.append(action);
             rows.append(tr);
         });

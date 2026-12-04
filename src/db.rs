@@ -72,6 +72,13 @@ pub fn string(doc: &Document, key: &str) -> String {
 pub fn bool_field(doc: &Document, key: &str) -> bool {
     doc.get_bool(key).unwrap_or(false)
 }
+pub fn date_field(doc: &Document, key: &str) -> Option<bson::DateTime> {
+    match doc.get(key)? {
+        bson::Bson::DateTime(value) => Some(*value),
+        bson::Bson::String(value) => bson::DateTime::parse_rfc3339_str(value).ok(),
+        _ => None,
+    }
+}
 pub fn id_string(doc: &Document) -> String {
     doc.get_object_id("_id")
         .map(|id| id.to_hex())

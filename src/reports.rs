@@ -2,18 +2,35 @@ use crate::{AppState, ReqCtx, db, render, reviews, view};
 use axum::{
     body::Bytes,
     http::{Method, StatusCode, header},
-    response::Response,
+    response::{Html, IntoResponse, Response},
 };
 use futures::stream;
 use mongodb::bson::{self, Document, doc, oid::ObjectId};
+use regex::Regex;
 use serde_json::{Value, json};
+use std::{collections::HashSet, future::Future, sync::LazyLock, time::Duration};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+mod enriched;
 mod worker;
+
 pub(crate) use worker::start_worker;
+
+pub(crate) const REPORT_RECORD_LIMIT: usize = 500;
+
+fn report_document(job: &Document) -> Option<&Document> {
+    job.get_document("report")
+        .ok()
+        .filter(|report| !report.is_empty())
+}
 
 fn job_public(document: &Document) -> Value {
     let mut job = db::public_id(db::bson_json(document));
     if let Some(obj) = job.as_object_mut() {
+        obj.insert(
+            "report_available".into(),
+            json!(report_document(document).is_some()),
+        );
         for name in [
             "records",
             "managed_by_user_id",
@@ -105,6 +122,19 @@ fn first_text(value: &Value, fields: &[&str]) -> String {
     }
     String::new()
 }
+
+pub(crate) fn record_title(record: &Value) -> String {
+    let title = first_text(record, &["title", "vulName", "advisory_title"]);
+    if title.is_empty() {
+        first_text(
+            &record["details"],
+            &["title", "vulName", "advisory_title", "code", "cve"],
+        )
+    } else {
+        title
+    }
+}
+
 fn strings(value: &Value) -> Vec<String> {
     match value {
         Value::String(s) => {
@@ -119,6 +149,32 @@ fn strings(value: &Value) -> Vec<String> {
         _ => vec![],
     }
 }
+
+pub(crate) fn record_cve_ids(record: &Value) -> Vec<String> {
+    static CVE_MENTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bCVE-[0-9]{4}-[0-9]{4,}\b").unwrap());
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let primary = match record["source"]["provider"].as_str() {
+        Some("cve") => Some(reviews::cve_id_from_value(record)),
+        Some("nvd") => crate::newsletter_normalizer::nvd_cve_id(record, &record["details"], &[]),
+        _ => None,
+    };
+    if let Some(primary) = primary.filter(|id| !id.is_empty()) {
+        seen.insert(primary.clone());
+        ids.push(primary);
+    }
+    for text in strings(record) {
+        for matched in CVE_MENTION.find_iter(&text) {
+            let id = matched.as_str().to_ascii_uppercase();
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
 fn template_report(records: &[Value]) -> Value {
     let mut highlights = Vec::new();
     let mut recommendations = Vec::new();
@@ -126,19 +182,13 @@ fn template_report(records: &[Value]) -> Value {
     let mut with_affected = 0;
     let mut with_recommendation = 0;
     let mut with_reference = 0;
+    let mut has_news = false;
     for (index, record) in records.iter().enumerate() {
         let details = &record["details"];
-        let title = first_text(record, &["title", "vulName", "advisory_title"]);
+        let source = record["source"]["provider"].as_str().unwrap_or_default();
+        let title = record_title(record);
         let title = if title.is_empty() {
-            let v = first_text(
-                details,
-                &["title", "vulName", "advisory_title", "code", "cve"],
-            );
-            if v.is_empty() {
-                format!("Vulnerability record {}", index + 1)
-            } else {
-                v
-            }
+            format!("Vulnerability record {}", index + 1)
         } else {
             title
         };
@@ -177,7 +227,7 @@ fn template_report(records: &[Value]) -> Value {
         .flat_map(|key| strings(&details[*key]))
         .collect::<Vec<_>>();
         let mut newsletter = json!({"overview":summary,"severity":if severity.is_empty(){vec![]}else{vec![severity.clone()]},"impacts":[],"affected":affected,"cves":if code.is_empty(){vec![]}else{vec![code.clone()]},"recommendations":recs,"references":refs,"related_links":[],"show_severity":!severity.is_empty(),"show_impacts":false,"show_affected":!affected.is_empty(),"show_recommendations":true,"labels":{"overview":"Overview:","severity":"Severity:","affected":"Affected system:","recommendations":"Recommendations:","references":"References:"}});
-        if record.pointer("/source/provider").and_then(Value::as_str) == Some("splunk") {
+        if source == "splunk" {
             let normalized = crate::newsletter_normalizer::normalize(record, "splunk", &json!({}));
             for field in ["overview", "overview_blocks", "affected_table"] {
                 newsletter[field] = normalized[field].clone();
@@ -186,9 +236,20 @@ fn template_report(records: &[Value]) -> Value {
                 json!(!affected.is_empty() || newsletter["affected_table"].is_object());
         }
         let mut source_link = first_text(&record["source"], &["detail_url", "url"]);
-        if record.pointer("/source/provider").and_then(Value::as_str) == Some("wiz") {
-            newsletter = crate::newsletter_normalizer::normalize(record, "wiz", &json!({}));
-            summary = first_text(&newsletter, &["overview"]);
+        if crate::source_categories::is_news(source) {
+            has_news = true;
+            newsletter = crate::newsletter_normalizer::normalize(record, source, &json!({}));
+            if let Some(excerpt) = newsletter["article_excerpt"].as_str() {
+                summary = excerpt.to_owned();
+                newsletter["overview"] = json!(summary);
+                newsletter["overview_blocks"] = if summary.is_empty() {
+                    json!([])
+                } else {
+                    json!([{"kind":"paragraph", "text":summary}])
+                };
+            } else {
+                summary = first_text(&newsletter, &["overview"]);
+            }
             affected = strings(&newsletter["affected"]);
             refs = strings(&newsletter["references"]);
             source_link = refs.first().cloned().unwrap_or_default();
@@ -209,8 +270,9 @@ fn template_report(records: &[Value]) -> Value {
         highlights.push(json!({"title":title,"code":code,"severity":severity,"summary":summary,"affected":affected,"references":refs,"source_link":source_link,"newsletter":newsletter}));
     }
     let n = records.len();
+    let kind = if has_news { "source" } else { "vulnerability" };
     let summary = format!(
-        "This report contains {n} vulnerability {}. Severity or status data is available for {with_severity} of {n} records. Affected product or system data is available for {with_affected} of {n} records. Remediation guidance is available for {with_recommendation} of {n} records.",
+        "This report contains {n} {kind} {}. Severity or status data is available for {with_severity} of {n} records. Affected product or system data is available for {with_affected} of {n} records. Remediation guidance is available for {with_recommendation} of {n} records.",
         if n == 1 { "record" } else { "records" }
     );
     recommendations.sort();
@@ -220,172 +282,414 @@ fn template_report(records: &[Value]) -> Value {
     }
     json!({"title":"Cybersecurity Report","executive_summary":summary,"highlights":highlights,"trends":[format!("Severity or status coverage: {with_severity} of {n} records."),format!("Affected product or system coverage: {with_affected} of {n} records."),format!("Remediation guidance coverage: {with_recommendation} of {n} records."),format!("Reference coverage: {with_reference} of {n} records.")],"recommendations":recommendations,"template_mode":true})
 }
-struct JobRun<'a> {
+fn log_event(now: bson::DateTime, message: &str) -> Document {
+    doc! {"timestamp":now,"message":message}
+}
+
+pub(crate) async fn create_job(
+    state: &AppState,
+    mut job: Document,
+    mut inputs: Vec<Document>,
+    message: &str,
+) -> Result<ObjectId, mongodb::error::Error> {
+    let id = ObjectId::new();
+    let now = bson::DateTime::now();
+    let mode = db::string(&job, "generation_mode");
+    let template = mode == "template";
+    let count = inputs.len() as i64;
+    job.extend(doc! {
+        "_id": id, "effective_generation_mode": mode,
+        "report_language": "en", "effective_report_language": "en",
+        "source_count": count, "processed_count": 0, "current_position": 0,
+        "item_fallback_count": 0, "created_at": now, "updated_at": now,
+        "provider": if template { "Fixed Template" } else { "MongoDB + llama-server" },
+        "model": if template { "Fixed Template" } else { "Enriched Weekly" },
+        "progress_percent": 0, "progress_current": 0, "progress_total": count,
+        "progress_label": "Queued", "pipeline_logs": [log_event(now, message)]
+    });
+    let durable = worker::prepare_job(&mut job);
+    for (position, input) in inputs.iter_mut().enumerate() {
+        input.insert("job_id", id);
+        input.insert("position", position as i64);
+    }
+    let records = db::collection(&state.web, "report_job_inputs");
+    let jobs = db::collection(&state.web, "report_jobs");
+    let result = async {
+        let save_inputs = records.insert_many(inputs);
+        let publish_job = jobs.insert_one(job);
+        if durable {
+            save_inputs.write_concern(worker::write_concern()).await?;
+            publish_job.write_concern(worker::write_concern()).await
+        } else {
+            save_inputs.await?;
+            publish_job.await
+        }
+    }
+    .await;
+    let Err(error) = result else { return Ok(id) };
+    match jobs.find_one(doc! {"_id": id}).await {
+        Ok(Some(_)) => return Ok(id),
+        Ok(None) => {
+            if let Err(cleanup) = records.delete_many(doc! {"job_id": id}).await {
+                tracing::warn!(%id, %cleanup, "Unable to clean up incomplete report inputs");
+            }
+        }
+        Err(check) => {
+            tracing::warn!(%id, %check, "Unable to check whether the report job was created")
+        }
+    };
+    Err(error)
+}
+
+fn saved_progress_events(document: &Document) -> Vec<bson::Bson> {
+    let event = |field, message| {
+        let mut entry = doc! {"message":message};
+        if let Some(timestamp) = document.get(field) {
+            entry.insert("timestamp", timestamp.clone());
+        }
+        bson::Bson::Document(entry)
+    };
+    let mut logs = Vec::new();
+    if document.contains_key("created_at") {
+        logs.push(event("created_at", "Report created.".to_owned()));
+    }
+    if document.contains_key("started_at") {
+        logs.push(event("started_at", "Report generation started.".to_owned()));
+    }
+    let detail = [
+        db::string(document, "error"),
+        db::string(document, "status_message"),
+    ]
+    .into_iter()
+    .find(|message| !message.is_empty());
+    let stage = db::string(document, "progress_label");
+    let last = detail.unwrap_or_else(|| match document.get_str("status") {
+        Ok("completed") => "Report completed.".into(),
+        Ok("failed") => "Report generation failed.".into(),
+        Ok("cancelled") => "Report cancelled.".into(),
+        Ok("queued") => "Waiting for the report worker.".into(),
+        _ if !stage.is_empty() => format!("Last saved stage · {stage}"),
+        _ => String::new(),
+    });
+    if !last.is_empty() {
+        logs.push(event("updated_at", last));
+    }
+    logs
+}
+
+fn log_response(document: &Document) -> Value {
+    let mut result = Document::new();
+    for key in [
+        "status",
+        "progress_label",
+        "progress_current",
+        "progress_total",
+        "progress_percent",
+        "status_message",
+        "error",
+        "created_at",
+        "started_at",
+        "updated_at",
+    ] {
+        if let Some(value) = document.get(key) {
+            result.insert(key, value.clone());
+        }
+    }
+    result.insert(
+        "logs",
+        document
+            .get_array("pipeline_logs")
+            .ok()
+            .filter(|logs| !logs.is_empty())
+            .cloned()
+            .unwrap_or_else(|| saved_progress_events(document)),
+    );
+    db::bson_json(&result)
+}
+
+struct Pipeline<'a> {
     state: &'a AppState,
     id: ObjectId,
+    total: usize,
     claim: Option<worker::Claim>,
 }
 
-impl JobRun<'_> {
-    fn filter(&self) -> Document {
-        self.claim.map_or_else(
-            || doc! {"_id": self.id, "status":{"$ne":"cancelled"}, "durable_queue":{"$ne":true}},
-            worker::Claim::filter,
-        )
-    }
-
-    async fn write(&self, update: Document) -> bool {
-        let jobs = db::collection(&self.state.web, "report_jobs");
-        let operation = jobs.update_one(self.filter(), update);
-        let result = if self.claim.is_some() {
-            operation.write_concern(worker::write_concern()).await
-        } else {
-            operation.await
-        };
-        result.is_ok_and(|result| result.matched_count == 1)
-    }
-
-    async fn progress(&self, fields: Document) -> bool {
-        self.write(doc! {"$set": fields}).await
-    }
-
-    async fn finish(&self, mut fields: Document, message: Option<&str>) -> bool {
+impl Pipeline<'_> {
+    async fn write(
+        &self,
+        mut filter: Document,
+        mut values: Document,
+        message: Option<&str>,
+    ) -> Result<bool, String> {
         let now = bson::DateTime::now();
-        fields.insert("updated_at", now);
-        let mut update = doc! {"$set": fields};
+        filter.insert("_id", self.id);
+        let filter = match self.claim {
+            Some(claim) => doc! {"$and":[filter, claim.filter()]},
+            None => filter,
+        };
+        values.insert("updated_at", now);
+        let terminal = matches!(values.get_str("status"), Ok("completed" | "failed"));
+        let mut changes = doc! {"$set":values};
         if let Some(message) = message {
-            update.insert(
-                "$push",
-                doc! {"pipeline_logs": {"timestamp": now, "message": message}},
-            );
+            changes.insert("$push", doc! {"pipeline_logs":log_event(now, message)});
         }
-        if self.claim.is_some() {
-            update.insert(
-                "$unset",
-                doc! {"worker_claim": "", "worker_lease_until": ""},
-            );
+        if terminal && self.claim.is_some() {
+            changes.insert("$unset", doc! {"worker_claim":"", "worker_lease_until":""});
         }
-        self.write(update).await
+        let jobs = db::collection(&self.state.web, "report_jobs");
+        let update = jobs.update_one(filter, changes);
+        let result = if self.claim.is_some() {
+            update.write_concern(worker::write_concern()).await
+        } else {
+            update.await
+        };
+        result
+            .map(|result| result.matched_count == 1)
+            .map_err(|error| format!("Unable to save report job progress: {error}"))
+    }
+
+    async fn step(
+        &self,
+        stage: &str,
+        position: usize,
+        percent: usize,
+        message: &str,
+    ) -> Result<(), String> {
+        if self
+            .write(
+                doc! {"status":"running"},
+                doc! {"progress_label":stage,"progress_current":position as i64,
+                "progress_total":self.total as i64,"progress_percent":percent as i64,
+                "status_message":message},
+                Some(message),
+            )
+            .await?
+        {
+            Ok(())
+        } else {
+            Err("Report job stopped.".into())
+        }
+    }
+
+    async fn with_progress<T>(
+        &self,
+        activity: &str,
+        work: impl Future<Output = T>,
+    ) -> Result<T, String> {
+        let start = Instant::now();
+        let interval = Duration::from_secs(15);
+        let mut ticks = interval_at(start + interval, interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return Ok(result),
+                _ = ticks.tick() => {
+                    let message = format!("{activity} · Waiting {} seconds for a response", start.elapsed().as_secs());
+                    if !self.write(
+                        doc! {"status":"running"},
+                        doc! {"status_message":&message},
+                        Some(&message),
+                    ).await? {
+                        return Err("Report job stopped.".into());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn generate(&self, job: &Document) -> Result<bool, String> {
+        let inputs = db::find_sorted(
+            &self.state.web,
+            "report_job_inputs",
+            doc! {"job_id":self.id},
+            doc! {"position":1},
+            REPORT_RECORD_LIMIT as i64,
+        )
+        .await
+        .map_err(|error| format!("Unable to load report sources: {error}"))?;
+        let mut records = Vec::with_capacity(inputs.len());
+        for (index, item) in inputs.into_iter().enumerate() {
+            let position = index + 1;
+            self.step(
+                "Loading sources",
+                position,
+                10 * index / self.total.max(1),
+                &format!("Loading source {position} of {}.", self.total),
+            )
+            .await?;
+            let record = if let Ok(details) = item.get_document("details") {
+                let mut value = db::news_json(&item);
+                value["details"] = db::bson_json(details);
+                value
+            } else if let Ok(uploaded) = item.get_document("uploaded_record") {
+                db::news_json(uploaded)
+            } else if let Some(record_id) = item.get("record_id") {
+                let document = db::find_one(
+                    &self.state.vuln,
+                    &self.state.cfg.vulnerabilities_collection,
+                    doc! {"_id": {"$eq": record_id.clone()}},
+                )
+                .await
+                .map_err(|error| format!("Unable to load report record {position}: {error}"))?
+                .ok_or_else(|| format!("Report record {position} is no longer available."))?;
+                let mut value = db::news_json(&document);
+                if !value["details"].is_object() {
+                    value["details"] = json!({});
+                }
+                value
+            } else {
+                let source = db::string(&item, "source_collection");
+                let selection_id = db::string(&item, "selection_id");
+                let document = reviews::resolve(self.state, &source, &selection_id)
+                    .await
+                    .ok_or_else(|| format!("Selected record not found: {selection_id}"))?;
+                db::news_json(&document)
+            };
+            if !record["details"].is_object() {
+                return Err(format!("Selected record {position} has no details object."));
+            }
+            records.push(record);
+        }
+        if records.len() != self.total || records.is_empty() {
+            return Err(format!(
+                "Expected {} report records and loaded {}.",
+                self.total,
+                records.len()
+            ));
+        }
+        if !self
+            .write(
+                doc! {"status":"running"},
+                doc! {"processed_count":self.total as i64,"current_position":self.total as i64},
+                None,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        let report = if job.get_str("generation_mode") == Ok("template") {
+            self.step(
+                "Generating report",
+                self.total,
+                80,
+                "Formatting the report sources.",
+            )
+            .await?;
+            template_report(&records)
+        } else {
+            enriched::generate(self, &records, &db::string(job, "search_prompt")).await?
+        };
+        self.step("Saving report", self.total, 98, "Saving the report.")
+            .await?;
+        self.complete(&report, "Report completed.").await
+    }
+
+    async fn complete(&self, report: &Value, message: &str) -> Result<bool, String> {
+        let report = db::json_doc(report)
+            .map_err(|error| format!("Unable to encode the report: {error}"))?;
+        self.write(
+            doc! {"status":"running"},
+            doc! {"status":"completed","report":report,"progress_percent":100,
+            "progress_current":self.total as i64,"progress_label":"Completed",
+            "status_message":message,"completed_at":bson::DateTime::now()},
+            Some(message),
+        )
+        .await
     }
 
     async fn fail(&self, error: &str) {
-        self.finish(doc! {"status":"failed", "error": error}, None)
-            .await;
+        if let Err(save_error) = self
+            .write(
+                doc! {"status":{"$in":["queued","running"]}},
+                doc! {"status":"failed","error":error,"status_message":error},
+                Some(&format!("Report failed. {error}")),
+            )
+            .await
+        {
+            tracing::error!(id = %self.id, %error, %save_error, "Unable to mark report job failed");
+        }
     }
 }
 
-pub(crate) async fn run(state: AppState, id: ObjectId) {
+pub(crate) async fn run(state: AppState, id: ObjectId) -> bool {
     let jobs = db::collection(&state.web, "report_jobs");
-    let Some(job) = jobs
-        .find_one(doc! {"_id": id, "durable_queue":{"$ne":true}})
-        .await
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    execute(&state, job, None).await;
-}
-
-async fn execute(state: &AppState, document: Document, claim: Option<worker::Claim>) {
-    let Ok(id) = document.get_object_id("_id") else {
-        return;
-    };
-    let run = JobRun { state, id, claim };
-    if document.get_str("job_type") == Ok("translation") {
-        let language = db::string(&document, "report_language");
-        if let Ok(source) = document.get_object_id("translated_from_job_id") {
-            translate(&run, source, &language).await;
-        } else {
-            run.fail("Original report was not identified.").await;
-        }
-        return;
-    }
-    let mode = db::string(&document, "generation_mode");
-    let now = bson::DateTime::now();
-    if !run.progress(doc! {"status":"running","started_at":now,"updated_at":now,"progress_label":"Loading sources"}).await {
-        return;
-    }
-    let mut inputs = match db::find_sorted(
-        &state.web,
-        "report_job_inputs",
-        doc! {"job_id":id},
-        doc! {"position":1},
-        500,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            if claim.is_none() {
-                run.fail(&e.to_string()).await;
-            }
-            return;
-        }
-    };
-    if claim.is_some() && document.get_i64("source_count").ok() != Some(inputs.len() as i64) {
-        run.fail("Report source list is incomplete. Submit the report again.")
-            .await;
-        return;
-    }
-    let mut records = Vec::new();
-    let total = inputs.len();
-    for (position, item) in inputs.drain(..).enumerate() {
-        let record = if let Ok(details) = item.get_document("details") {
-            let mut v = db::news_json(&item);
-            v["details"] = db::bson_json(details);
-            v
-        } else {
-            let selection_id = db::string(&item, "selection_id");
-            match reviews::resolve_result(state, &selection_id).await {
-                Ok(Some(v)) => db::news_json(&v),
-                Ok(None) => {
-                    run.fail(&format!("Selected vulnerability not found: {selection_id}"))
-                        .await;
-                    return;
-                }
-                Err(error) => {
-                    if claim.is_none() {
-                        run.fail(&error.to_string()).await;
-                    }
-                    return;
-                }
+    loop {
+        let job = match jobs.find_one(doc! {"_id":id}).await {
+            Ok(Some(job)) => job,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::error!(%id, %error, "Unable to load report job");
+                return false;
             }
         };
-        if !record["details"].is_object() {
-            run.fail("Selected vulnerability has no details object.")
-                .await;
-            return;
+        if job.get_bool("durable_queue") != Ok(true) {
+            return execute(&state, job, None).await;
         }
-        records.push(record);
-        if !run.progress(doc! {"processed_count":(position+1) as i64,"current_position":(position+1) as i64,"progress_current":(position+1) as i64,"progress_percent":((position+1)*80/total.max(1)) as i64,"updated_at":bson::DateTime::now()}).await {
-            return;
+        match job.get_str("status") {
+            Ok("completed") => return true,
+            Ok("queued" | "running") => tokio::time::sleep(Duration::from_secs(2)).await,
+            _ => return false,
         }
     }
-    let report = if mode == "template" {
-        template_report(&records)
+}
+
+async fn execute(state: &AppState, job: Document, claim: Option<worker::Claim>) -> bool {
+    let Ok(id) = job.get_object_id("_id") else {
+        return false;
+    };
+    let count = job
+        .get_i64("source_count")
+        .or_else(|_| job.get_i32("source_count").map(i64::from))
+        .unwrap_or(0);
+    let pipeline = Pipeline {
+        state,
+        id,
+        total: count.max(0) as usize,
+        claim,
+    };
+    let translation = job.get_str("job_type") == Ok("translation");
+    let (stage, message) = if translation {
+        ("Translating report", "Preparing report translation.")
     } else {
-        match enriched_report(state, &records, &db::string(&document, "search_prompt")).await {
-            Ok(v) => v,
-            Err(e) => {
-                run.finish(
-                    doc! {"status":"failed","error":&e,"status_message":&e},
-                    Some(&e),
-                )
-                .await;
-                return;
-            }
+        ("Loading sources", "Loading report sources.")
+    };
+    let (filter, values) = if claim.is_some() {
+        (doc! {"status":"running"}, doc! {"progress_label":stage})
+    } else {
+        (
+            doc! {"status":{"$in":["queued","running"]},"started_at":{"$exists":false}},
+            doc! {"status":"running","started_at":bson::DateTime::now(),"progress_label":stage},
+        )
+    };
+    let result = async {
+        if !pipeline.write(filter, values, Some(message)).await? {
+            return Ok(false);
         }
-    };
-    let now = bson::DateTime::now();
-    let Ok(report) = db::json_doc(&report) else {
-        run.fail("Unable to encode the generated report.").await;
-        return;
-    };
-    if run.finish(doc! {"status":"completed","report":report,"progress_percent":100,"progress_current":total as i64,"progress_total":total as i64,"progress_label":"Completed","completed_at":now}, Some("Report completed.")).await {
-        let _ = db::collection(&state.web, "report_job_inputs")
-            .delete_many(doc! {"job_id":id})
-            .await;
+        if translation {
+            let source_id = job
+                .get_object_id("translated_from_job_id")
+                .map_err(|_| "The original report is missing.".to_owned())?;
+            let language = job.get_str("report_language").unwrap_or_default();
+            translate(&pipeline, source_id, language).await
+        } else {
+            pipeline.generate(&job).await
+        }
+    }
+    .await;
+    match result {
+        Ok(true) => {
+            let _ = db::collection(&state.web, "report_job_inputs")
+                .delete_many(doc! {"job_id":id})
+                .await;
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            pipeline.fail(&error).await;
+            false
+        }
     }
 }
 
@@ -399,10 +703,12 @@ fn parse_json_content(content: &str) -> Result<Value, String> {
     let end = content
         .rfind('}')
         .ok_or("AI response did not contain JSON.")?;
-    serde_json::from_str(&content[start..=end])
-        .map_err(|_| "AI response contained invalid JSON.".into())
+    let candidate = content
+        .get(start..=end)
+        .ok_or("AI response contained invalid JSON.")?;
+    serde_json::from_str(candidate).map_err(|_| "AI response contained invalid JSON.".into())
 }
-async fn llama(state: &AppState, prompt: &str) -> Result<Value, String> {
+async fn llama_json(state: &AppState, prompt: &str, compact: bool) -> Result<Value, String> {
     let base = state.cfg.value(
         "ENRICHED_LLM_BASE_URL",
         "/enriched/llm_base_url",
@@ -415,7 +721,11 @@ async fn llama(state: &AppState, prompt: &str) -> Result<Value, String> {
         "{}/chat/completions",
         base.as_str().unwrap_or("").trim_end_matches('/')
     );
-    let payload = json!({"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Do not include markdown."},{"role":"user","content":prompt}],"temperature":0.1,"max_tokens":4096});
+    let mut payload = json!({"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Do not include markdown."},{"role":"user","content":prompt}],"temperature":0.1,"max_tokens":4096});
+    if compact {
+        payload["chat_template_kwargs"] = json!({"enable_thinking":false});
+        payload["response_format"] = json!({"type":"json_object"});
+    }
     let response = state
         .http
         .post(url)
@@ -434,157 +744,115 @@ async fn llama(state: &AppState, prompt: &str) -> Result<Value, String> {
         .ok_or("llama-server returned no message.")?;
     parse_json_content(content)
 }
-async fn enriched_report(
-    state: &AppState,
-    records: &[Value],
-    extra_prompt: &str,
-) -> Result<Value, String> {
-    let keys = std::env::var("TAVILY_API_KEYS")
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .unwrap_or_else(|| {
-            std::env::var("TAVILY_API_KEY")
-                .ok()
-                .into_iter()
-                .collect::<Vec<_>>()
-        });
-    let key = keys
-        .first()
-        .filter(|v| !v.is_empty())
-        .ok_or("TAVILY_API_KEY is required for enriched reports.")?;
-    let mut cards = Vec::new();
-    for record in records {
-        let identifier = first_text(record, &["code", "cve", "title"]);
-        let identifier = if identifier.is_empty() {
-            first_text(&record["details"], &["id", "cveId", "cve_id"])
-        } else {
-            identifier
-        };
-        let query = format!("{identifier} vulnerability vendor advisory patch");
-        let search = state
-            .http
-            .post("https://api.tavily.com/search")
-            .json(&json!({"api_key":key,"query":query,"search_depth":"advanced","max_results":6}))
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| format!("Tavily search failed: {e}"))?;
-        if !search.status().is_success() {
-            return Err(format!("Tavily search returned HTTP {}", search.status()));
-        }
-        let result: Value = search.json().await.map_err(|e| e.to_string())?;
-        let sources = result["results"].as_array().cloned().unwrap_or_default();
-        let evidence: Vec<Value> = sources
-            .iter()
-            .take(6)
-            .map(|v| json!({"title":v["title"],"url":v["url"],"content":v["content"]}))
-            .collect();
-        let prompt = format!(
-            "Create a factual vulnerability card as JSON with keys cve_id, vendor, product, severity, what_happened, why_matters, how_to_respond, source_urls. Use only the source record and search evidence. If unknown, say not confirmed. Additional user focus: {}\nSource record: {}\nSearch evidence: {}",
-            extra_prompt,
-            record,
-            json!(evidence)
-        );
-        let mut card = llama(state, &prompt).await?;
-        if !card.is_object() {
-            return Err("AI card must be a JSON object.".into());
-        }
-        for field in [
-            "cve_id",
-            "vendor",
-            "product",
-            "severity",
-            "what_happened",
-            "why_matters",
-            "how_to_respond",
-        ] {
-            if card.get(field).and_then(Value::as_str).is_none() {
-                card[field] = json!(if field == "cve_id" {
-                    identifier.as_str()
-                } else {
-                    "Not confirmed from available sources."
-                })
-            }
-        }
-        let urls: Vec<String> = sources
-            .iter()
-            .filter_map(|v| v["url"].as_str())
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-            .map(str::to_owned)
-            .collect();
-        card["source_urls"] = json!(urls);
-        cards.push(card);
-    }
-    let ids = cards
-        .iter()
-        .filter_map(|c| c["cve_id"].as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(
-        json!({"title":"Enriched Weekly Cybersecurity Report","executive_summary":{"key_findings":[format!("Reviewed {} CVE candidate(s): {ids}.",cards.len())]},"vulnerability_detail_table":{"rows":cards}}),
-    )
-}
-async fn translate(run: &JobRun<'_>, source_id: ObjectId, language: &str) {
-    let jobs = db::collection(&run.state.web, "report_jobs");
-    let source = match jobs
-        .find_one(doc! {"_id":source_id, "status":"completed"})
+async fn translate(
+    pipeline: &Pipeline<'_>,
+    source_id: ObjectId,
+    language: &str,
+) -> Result<bool, String> {
+    let source = db::collection(&pipeline.state.web, "report_jobs")
+        .find_one(doc! {"_id":source_id})
         .await
-    {
-        Ok(Some(source)) => source,
-        Ok(None) => {
-            run.fail("Original completed report was not found.").await;
-            return;
-        }
-        Err(_) => return,
-    };
-    let report = source
-        .get_document("report")
+        .map_err(|error| format!("Unable to load the original report: {error}"))?
+        .ok_or("The original report no longer exists.")?;
+    let report = report_document(&source)
         .map(db::bson_json)
-        .unwrap_or(json!({}));
-    if !run
-        .progress(doc! {"status":"running","started_at":bson::DateTime::now()})
-        .await
-    {
-        return;
-    }
+        .ok_or("The original report has no saved content.")?;
     let target = if language == "zh" {
         "Traditional Chinese"
     } else {
         "Simplified Chinese"
     };
-    let prompt = format!(
-        "Translate all human-readable strings in this JSON report into {target}. Preserve keys, URLs, CVE identifiers, and structure exactly. Return valid JSON only. Report: {report}"
-    );
-    match llama(run.state, &prompt).await {
-        Ok(translated) => {
-            let Ok(report) = db::json_doc(&translated) else {
-                run.fail("Unable to encode the translated report.").await;
-                return;
-            };
-            run.finish(doc! {"status":"completed","report":report,"progress_percent":100,"completed_at":bson::DateTime::now()}, Some("Translation completed.")).await;
-        }
-        Err(error) => {
-            run.fail(&error).await;
-        }
-    }
+    let translated = if is_grouped_report(&report) {
+        enriched::translate(pipeline, report, target).await?
+    } else {
+        let prompt = format!(
+            "Translate all human-readable strings in this JSON report into {target}. Preserve keys, URLs, CVE identifiers, and structure exactly. Return valid JSON only. Report: {report}"
+        );
+        pipeline
+            .with_progress(
+                "Translating report",
+                llama_json(pipeline.state, &prompt, false),
+            )
+            .await??
+    };
+    pipeline
+        .complete(&translated, "Translation completed.")
+        .await
 }
+pub(crate) fn is_grouped_report(report: &Value) -> bool {
+    matches!(report["schema_version"].as_i64(), Some(2 | 3))
+}
+
+pub(crate) fn render_grouped_report(
+    templates: &minijinja::Environment<'_>,
+    report: &Value,
+    language: &str,
+) -> Result<String, minijinja::Error> {
+    let html_language = match language {
+        "zh" => "zh-Hant",
+        "ch" => "zh-Hans",
+        _ => "en",
+    };
+    templates
+        .get_template("reports/grouped.html")?
+        .render(json!({
+            "report":report,
+            "report_language":language,
+            "html_language":html_language,
+        }))
+}
+
+fn report_output_error(
+    state: &AppState,
+    ctx: &ReqCtx,
+    attachment: bool,
+    status: StatusCode,
+    message: &str,
+) -> Response {
+    if attachment {
+        return view::error(status, message);
+    }
+    let mut response = render(
+        state,
+        ctx,
+        "reports/preview_status.html",
+        json!({"message":message}),
+    );
+    *response.status_mut() = status;
+    response
+}
+
 async fn report_html(
     state: &AppState,
     ctx: &ReqCtx,
     document: &Document,
     attachment: bool,
 ) -> Response {
+    let stored_language = ["effective_report_language", "report_language"]
+        .into_iter()
+        .filter_map(|key| document.get_str(key).ok())
+        .find(|language| matches!(*language, "en" | "zh" | "ch"))
+        .unwrap_or("en");
     let language = ctx.arg("language");
     let language = if language.is_empty() {
-        db::string(document, "report_language")
+        stored_language.to_owned()
     } else {
         language
     };
     if !matches!(language.as_str(), "en" | "zh" | "ch") {
-        return view::error(StatusCode::BAD_REQUEST, "Invalid report language.");
+        return report_output_error(
+            state,
+            ctx,
+            attachment,
+            StatusCode::BAD_REQUEST,
+            "Invalid report language.",
+        );
     }
-    let mut report = document.get_document("report").map(db::bson_json).ok();
-    if language != "en" && db::string(document, "input_source") != "translation" {
+    let mut report = report_document(document).map(db::bson_json);
+    if language != "en"
+        && language != stored_language
+        && db::string(document, "input_source") != "translation"
+    {
         let id = document.get_object_id("_id").unwrap();
         let translation = db::find_one(
             &state.web,
@@ -594,30 +862,53 @@ async fn report_html(
         .await
         .ok()
         .flatten();
-        report = translation.and_then(|t| t.get_document("report").map(db::bson_json).ok());
+        report = translation.and_then(|t| report_document(&t).map(db::bson_json));
     }
     let Some(report) = report else {
-        return view::error(StatusCode::NOT_FOUND, "Completed report not found.");
+        let (status, message) = match document.get_str("status") {
+            Ok("queued" | "running") => (
+                StatusCode::CONFLICT,
+                "Preview is available after the report finishes generating.",
+            ),
+            _ => (StatusCode::NOT_FOUND, "Report preview unavailable."),
+        };
+        return report_output_error(state, ctx, attachment, status, message);
     };
-    let mode = db::string(document, "generation_mode");
-    let count = document.get_i64("source_count").unwrap_or(0);
-    let generated = format!(
-        "Generated {} from {} source records.",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
-        count
-    );
-    let labels = json!({"executive_summary":"Executive Summary","trends":"Trends","affected":"Affected","references":"References","recommended_actions":"Recommended Actions","strategic_recommendations":"Strategic Recommendations","high_priority_vulnerabilities":"High-Priority Vulnerabilities","vulnerability_cards":"Vulnerability Cards","severity":"Severity","vulnerability_overview":"Vulnerability Overview","risk_and_impact":"Risk and Impact","remediation_guidance":"Remediation Guidance","source_references":"Source References"});
-    let template = if mode == "template" {
-        "reports/generated.html"
+    let mut response = if is_grouped_report(&report) {
+        match render_grouped_report(&state.templates, &report, &language) {
+            Ok(html) => Html(html).into_response(),
+            Err(error) => {
+                tracing::error!(%error, "Unable to render grouped report");
+                return report_output_error(
+                    state,
+                    ctx,
+                    attachment,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to render the saved report.",
+                );
+            }
+        }
     } else {
-        "reports/enriched.html"
+        let mode = db::string(document, "generation_mode");
+        let count = document.get_i64("source_count").unwrap_or(0);
+        let generated = format!(
+            "Generated {} from {} source records.",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
+            count
+        );
+        let labels = json!({"executive_summary":"Executive Summary","trends":"Trends","affected":"Affected","references":"References","recommended_actions":"Recommended Actions","strategic_recommendations":"Strategic Recommendations","high_priority_vulnerabilities":"High-Priority Vulnerabilities","vulnerability_cards":"Report Details","severity":"Severity","cves":"CVEs","vulnerability_overview":"Overview","risk_and_impact":"Risk and Impact","remediation_guidance":"Remediation Guidance","source_references":"Source References"});
+        let template = if mode == "template" {
+            "reports/generated.html"
+        } else {
+            "reports/enriched.html"
+        };
+        render(
+            state,
+            ctx,
+            template,
+            json!({"report":report,"generated_label":generated,"source_count":count,"report_language":language,"html_language":if language=="en"{"en"}else if language=="zh"{"zh-Hant"}else{"zh-Hans"},"labels":labels}),
+        )
     };
-    let mut response = render(
-        state,
-        ctx,
-        template,
-        json!({"report":report,"generated_label":generated,"source_count":count,"report_language":language,"html_language":if language=="en"{"en"}else if language=="zh"{"zh-Hant"}else{"zh-Hans"},"labels":labels}),
-    );
     if attachment {
         let id = db::id_string(document);
         response.headers_mut().insert(
@@ -690,7 +981,42 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "Invalid report language.",
             ));
         }
-        let (source, inputs) = if let Some(raw) = upload {
+        let (source, inputs) = if let Some(filters) = data.get("filters") {
+            if upload.is_some()
+                || data["selections"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                return Some(view::error(
+                    StatusCode::BAD_REQUEST,
+                    "Choose one report input.",
+                ));
+            }
+            let inputs = match reviews::report_inputs(state, filters, REPORT_RECORD_LIMIT + 1).await
+            {
+                Ok(inputs) => inputs,
+                Err(response) => return Some(response),
+            };
+            if inputs.is_empty() {
+                return Some(view::error(
+                    StatusCode::BAD_REQUEST,
+                    "No records match the report filters. Adjust the filters and try again.",
+                ));
+            }
+            if inputs.len() > REPORT_RECORD_LIMIT {
+                return Some(view::error(
+                    StatusCode::BAD_REQUEST,
+                    "More than 500 records match the report filters. Narrow the filters and try again.",
+                ));
+            }
+            ("review_filters", inputs)
+        } else if let Some(raw) = upload {
+            if mode != "template" {
+                return Some(view::error(
+                    StatusCode::BAD_REQUEST,
+                    "JSON uploads use the Fixed Template report mode.",
+                ));
+            }
             let value: Value = match serde_json::from_slice(&raw) {
                 Ok(v) => v,
                 Err(_) => {
@@ -712,7 +1038,15 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                     "Each uploaded document must contain a details object.",
                 ));
             }
-            ("upload", items.clone())
+            let inputs = match items
+                .iter()
+                .map(|item| db::json_doc(item).map(|record| doc! {"uploaded_record": record}))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(inputs) => inputs,
+                Err(error) => return Some(view::error(StatusCode::BAD_REQUEST, &error)),
+            };
+            ("upload", inputs)
         } else {
             let Some(selections) = data.get("selections").and_then(Value::as_array) else {
                 return Some(view::error(
@@ -720,7 +1054,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                     "Select between 1 and 500 vulnerability records.",
                 ));
             };
-            if selections.is_empty() || selections.len() > 500 {
+            if selections.is_empty() || selections.len() > REPORT_RECORD_LIMIT {
                 return Some(view::error(
                     StatusCode::BAD_REQUEST,
                     "Select between 1 and 500 vulnerability records.",
@@ -742,109 +1076,43 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                         "Selected vulnerability not found.",
                     ));
                 };
-                let src = reviews::document_source(&document);
-                if mode == "enriched_weekly" && src != "cve" {
-                    return Some(view::error(
-                        StatusCode::BAD_REQUEST,
-                        "enriched_weekly reports only support CVE source records.",
-                    ));
-                }
-                items.push(json!({"source_collection":src,"selection_id":id,"identifier":id}));
+                items.push(doc! {
+                    "source_collection": reviews::document_source(&document),
+                    "selection_id": id, "identifier": id,
+                });
             }
             ("review_selections", items)
         };
-        if mode == "enriched_weekly" && source == "upload" {
-            return Some(view::error(
-                StatusCode::BAD_REQUEST,
-                "enriched_weekly reports require CVE source selections, not uploaded JSON.",
-            ));
-        }
-        if inputs.is_empty() || inputs.len() > 500 {
+        if inputs.is_empty() || inputs.len() > REPORT_RECORD_LIMIT {
             return Some(view::error(
                 StatusCode::BAD_REQUEST,
                 "At least one vulnerability record is required.",
             ));
         }
         let durable = worker::enabled();
-        let id = ObjectId::new();
-        let input_documents = inputs
-            .iter()
-            .enumerate()
-            .map(|(position, value)| {
-                let mut doc = db::json_doc(value)?;
-                doc.insert("job_id", id);
-                doc.insert("position", position as i64);
-                Ok(doc)
-            })
-            .collect::<Result<Vec<_>, String>>();
-        let Ok(input_documents) = input_documents else {
-            return Some(view::error(
-                StatusCode::BAD_REQUEST,
-                "Unable to encode report inputs.",
-            ));
-        };
-        let now = bson::DateTime::now();
-        let count = inputs.len() as i64;
-        let status = if !durable && mode == "template" {
+        let status = if mode == "template" && !durable {
             "running"
         } else {
             "queued"
         };
-        let mut document = doc! {"_id":id,"generation_mode":mode,"effective_generation_mode":mode,"report_language":"en","effective_report_language":"en","search_prompt":first_text(&data,&["search_prompt"]),"input_source":source,"source_count":count,"processed_count":0,"current_position":0,"item_fallback_count":0,"status":status,"created_at":now,"updated_at":now,"provider":if mode=="template"{"Fixed Template"}else{"Search API + llama-server"},"model":if mode=="template"{"Fixed Template"}else{"Enriched Weekly"},"progress_percent":0,"progress_current":0,"progress_total":count,"progress_label":"Queued","pipeline_logs":[]};
+        let mut document = doc! {
+            "generation_mode": mode, "status": status, "input_source": source,
+            "search_prompt": first_text(&data, &["search_prompt"]),
+        };
         if let Some(owner) = ctx.user_id() {
             document.insert("managed_by_user_id", owner);
         }
-        if durable {
-            document.insert("durable_queue", true);
-            document.insert("worker_ready", false);
-        }
-        let jobs = db::collection(&state.web, "report_jobs");
-        let insert = jobs.insert_one(document);
-        let inserted = if durable {
-            insert.write_concern(worker::write_concern()).await
-        } else {
-            insert.await
-        };
-        if inserted.is_err() {
-            return Some(view::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Unable to create report job.",
-            ));
-        }
-        let input_collection = db::collection(&state.web, "report_job_inputs");
-        let insert = input_collection.insert_many(input_documents);
-        let inputs_saved = if durable {
-            insert.write_concern(worker::write_concern()).await
-        } else {
-            insert.await
-        };
-        if inputs_saved.is_err() {
-            if durable {
-                let _ = jobs.update_one(
-                    doc! {"_id":id,"status":"queued","worker_ready":false},
-                    doc! {"$set":{"status":"failed","updated_at":bson::DateTime::now(),"error":"Unable to save report inputs. Submit the report again."}},
-                ).write_concern(worker::write_concern()).await;
-            }
-            return Some(view::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Unable to save report inputs.",
-            ));
-        }
-        if durable {
-            let published = jobs
-                .update_one(
-                    doc! {"_id":id,"status":"queued","worker_ready":false},
-                    doc! {"$set":{"worker_ready":true,"updated_at":bson::DateTime::now()}},
-                )
-                .write_concern(worker::write_concern())
-                .await;
-            if !published.is_ok_and(|update| update.matched_count == 1) {
+        let id = match create_job(state, document, inputs, "Report queued.").await {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::error!(%error, "Unable to create report job");
                 return Some(view::error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "Unable to queue report job.",
+                    "Unable to create report job.",
                 ));
             }
-        } else {
+        };
+        if !durable {
             tokio::spawn(run(state.clone(), id));
         }
         return Some(view::json_response(
@@ -904,18 +1172,16 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             ));
         }
         if action == "cancel" && ctx.method == Method::POST {
-            let jobs = db::collection(&state.web, "report_jobs");
-            let cancel = jobs.update_one(
-                doc! {"_id":oid,"status":{"$in":["queued","running"]}},
-                doc! {"$set":{"status":"cancelled","updated_at":bson::DateTime::now()},
-                "$unset":{"worker_claim":"","worker_lease_until":""}},
-            );
-            let cancelled = if document.get_bool("durable_queue") == Ok(true) {
-                cancel.write_concern(worker::write_concern()).await
-            } else {
-                cancel.await
-            };
-            let changed = cancelled.is_ok_and(|value| value.matched_count == 1);
+            let changed = db::collection(&state.web, "report_jobs")
+                .update_one(
+                    doc! {"_id":oid,"status":{"$in":["queued","running"]}},
+                    doc! {"$set":{"status":"cancelled","updated_at":bson::DateTime::now(),
+                        "status_message":"Cancelled by request."},
+                        "$push":{"pipeline_logs":log_event(bson::DateTime::now(),"Report cancelled by request.")}},
+                )
+                .await
+                .ok()
+                .is_some_and(|v| v.matched_count > 0);
             return Some(if changed {
                 view::json_response(StatusCode::OK, json!({"id":id,"status":"cancelled"}))
             } else {
@@ -923,10 +1189,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             });
         }
         if action == "logs" && ctx.method == Method::GET {
-            return Some(view::json_response(
-                StatusCode::OK,
-                json!({"logs":document.get_array("pipeline_logs").map(|v|v.iter().map(|v|serde_json::to_value(v).unwrap_or(Value::Null)).collect::<Vec<_>>()).unwrap_or_default()}),
-            ));
+            return Some(view::json_response(StatusCode::OK, log_response(&document)));
         }
         if action == "translations" && ctx.method == Method::POST {
             let language = ctx.field("language");
@@ -943,15 +1206,11 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 ));
             }
             let now = bson::DateTime::now();
-            let mut translation = doc! {"job_type":"translation","input_source":"translation","translated_from_job_id":oid,"generation_mode":db::string(&document,"generation_mode"),"report_language":&language,"source_count":document.get_i64("source_count").unwrap_or(0),"status":"queued","created_at":now,"updated_at":now,"provider":"llama-server","model":format!("Translation ({language})"),"progress_percent":0,"pipeline_logs":[]};
+            let mut translation = doc! {"job_type":"translation","input_source":"translation","translated_from_job_id":oid,"generation_mode":db::string(&document,"generation_mode"),"report_language":&language,"source_count":document.get_i64("source_count").unwrap_or(0),"status":"queued","created_at":now,"updated_at":now,"provider":"llama-server","model":format!("Translation ({language})"),"progress_percent":0,"progress_label":"Queued","pipeline_logs":[log_event(now, "Report translation queued.")]};
             if let Ok(owner) = document.get_object_id("managed_by_user_id") {
                 translation.insert("managed_by_user_id", owner);
             }
-            let durable = worker::enabled();
-            if durable {
-                translation.insert("durable_queue", true);
-                translation.insert("worker_ready", true);
-            }
+            let durable = worker::prepare_job(&mut translation);
             let jobs = db::collection(&state.web, "report_jobs");
             let insert = jobs.insert_one(translation);
             let inserted = if durable {
@@ -984,7 +1243,10 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         };
         if matches!(action, "preview" | "download") && ctx.method == Method::GET {
             let Some(document) = job(state, ctx, id).await else {
-                return Some(view::error(
+                return Some(report_output_error(
+                    state,
+                    ctx,
+                    action == "download",
                     StatusCode::NOT_FOUND,
                     "Completed report not found.",
                 ));
@@ -998,6 +1260,116 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_running_reports_show_saved_progress_when_the_log_is_empty() {
+        let time = bson::DateTime::from_millis(1_795_000_000_000);
+        let mut job = doc! {
+            "status":"running","progress_label":"Generating report","progress_percent":80,
+            "progress_current":4,"progress_total":4,
+            "created_at":time,"started_at":time,"updated_at":time,"pipeline_logs":[]
+        };
+        let state = log_response(&job);
+        assert_eq!(state["progress_label"], "Generating report");
+        assert_eq!(state["logs"][0]["message"], "Report created.");
+        assert_eq!(state["logs"][1]["message"], "Report generation started.");
+        assert_eq!(
+            state["logs"][2]["message"],
+            "Last saved stage · Generating report"
+        );
+        assert!(state["logs"][2]["timestamp"].is_object());
+        job.insert("pipeline_logs", vec!["Legacy entry"]);
+        assert_eq!(log_response(&job)["logs"], json!(["Legacy entry"]));
+    }
+
+    #[test]
+    fn malformed_ai_json_is_rejected_without_panicking() {
+        assert!(parse_json_content("} unfinished {").is_err());
+        assert_eq!(
+            parse_json_content("text {\"findings\":[]}").unwrap(),
+            json!({"findings":[]})
+        );
+    }
+
+    #[test]
+    fn preview_availability_requires_saved_report_output() {
+        let mut job = doc! {"status":"running","processed_count":3};
+        assert_eq!(job_public(&job)["report_available"], false);
+        job.insert("status", "completed");
+        assert_eq!(job_public(&job)["report_available"], false);
+        job.insert("report", doc! {"title":"Saved output"});
+        let public = job_public(&job);
+        assert_eq!(public["report_available"], true);
+        assert!(public.get("report").is_none());
+    }
+
+    #[test]
+    fn report_cves_include_explicit_ids_from_non_cve_sources() {
+        let article = json!({
+            "source":{"provider":"wiz"},
+            "code":"2026-45678",
+            "cve_ids":["CVE-2025-55182"],
+            "details":{
+                "content":"Advisory update\ncve-2025-55182 and CVE-2026-12345",
+                "references":[{"url":"https://example.com/CVE-2026-54321"}]
+            }
+        });
+        assert_eq!(
+            record_cve_ids(&article),
+            vec!["CVE-2025-55182", "CVE-2026-12345", "CVE-2026-54321"]
+        );
+        assert!(
+            record_cve_ids(&json!({"source":{"provider":"wiz"},"code":"2026-45678"})).is_empty()
+        );
+        assert_eq!(
+            record_cve_ids(&json!({"source":{"provider":"cve"},"code":"2025-55182"})),
+            vec!["CVE-2025-55182"]
+        );
+    }
+
+    #[test]
+    fn enriched_preview_renders_news_titles_and_legacy_cve_cards() {
+        let html = view::environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .get_template("reports/enriched.html")
+            .unwrap()
+            .render(json!({
+                "html_language":"en",
+                "labels":{"cves":"CVEs"},
+                "report":{
+                    "title":"Mixed report",
+                    "executive_summary":{"key_findings":[]},
+                    "vulnerability_detail_table":{"rows":[
+                        {"title":"News & analysis","cve_id":"CVE-2025-55182","cve_ids":["CVE-2025-55182","CVE-2026-12345"],"card_anchor":"record-1","source_urls":["https://example.com/article"]},
+                        {"cve_id":"CVE-2021-44228","vendor":"Example"}
+                    ]}
+                }
+            }))
+            .unwrap();
+        assert!(html.contains("News &amp; analysis"));
+        assert!(html.contains("example.com"));
+        assert!(html.contains("CVEs: CVE-2025-55182, CVE-2026-12345"));
+        assert!(html.contains(r##"href="#CVE-2021-44228""##));
+    }
+
+    #[test]
+    fn template_reports_use_a_publisher_excerpt_and_only_list_real_cves() {
+        let report = template_report(&[json!({
+            "title":"Security news",
+            "code":"security/example-news",
+            "source":{"provider":"bleepingcomputer", "detail_url":"https://example.com/example-news/"},
+            "details":{"summary":"Research & <details>"}
+        })]);
+        let newsletter = &report["highlights"][0]["newsletter"];
+        assert_eq!(newsletter["cves"], json!([]));
+        assert_eq!(newsletter["show_recommendations"], false);
+        let html = view::environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .get_template("reports/generated.html")
+            .unwrap()
+            .render(json!({"html_language":"en", "labels":{}, "report":report}))
+            .unwrap();
+        assert!(html.contains("Research &amp; &lt;details&gt;"));
+        assert!(!html.contains("Research & <details>"));
+    }
 
     #[test]
     fn template_reports_preserve_wiz_incidents_and_real_cves() {

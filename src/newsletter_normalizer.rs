@@ -10,7 +10,9 @@ mod wiz;
 #[cfg(test)]
 mod the_hacker_news;
 
-const ORDER: [&str; 12] = [
+pub(crate) const DEFAULT_SUBJECT: &str = "Security newsletter: {{title}}";
+
+const DEFAULT_FIELDS: &[&str] = &[
     "title",
     "collection",
     "overview",
@@ -24,6 +26,44 @@ const ORDER: [&str; 12] = [
     "references",
     "related_links",
 ];
+
+pub(crate) fn default_fields(source: &str) -> &'static [&'static str] {
+    if source == "nvd" {
+        &[
+            "title",
+            "cves",
+            "severity",
+            "cvss",
+            "overview",
+            "affected",
+            "references",
+            "related_links",
+        ]
+    } else {
+        DEFAULT_FIELDS
+    }
+}
+
+pub(crate) fn field_order(source: &str, config: &Value) -> Vec<String> {
+    config
+        .pointer(&format!("/sources/{source}/fields"))
+        .and_then(Value::as_array)
+        .map(|fields| {
+            let mut seen = HashSet::new();
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|field| DEFAULT_FIELDS.contains(field) && seen.insert(*field))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            default_fields(source)
+                .iter()
+                .map(|field| field.to_string())
+                .collect()
+        })
+}
 
 fn text(value: &Value) -> String {
     match value {
@@ -165,6 +205,24 @@ fn cves(input: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn nvd_cve_id(document: &Value, details: &Value, cve_ids: &[String]) -> Option<String> {
+    static IDENTIFIER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)^(?:CVE-)?([0-9]{4}-[0-9]{4,})$").unwrap());
+    [
+        document["code"].as_str(),
+        document["_id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("nvd:")),
+        details["cve_id"].as_str(),
+        document["cve_id"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|id| IDENTIFIER.captures(id.trim()))
+    .map(|capture| format!("CVE-{}", &capture[1]))
+    .or_else(|| cve_ids.first().cloned())
+}
+
 fn cvss(value: &Value, in_cvss: bool, key: &str, out: &mut Vec<String>) {
     let current = in_cvss || key.to_lowercase().contains("cvss");
     match value {
@@ -247,6 +305,21 @@ fn joined(value: &Value, fields: &[&str]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn version_status_table(value: &Value, last_field: &str, last_header: &str) -> Value {
+    let rows: Vec<_> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| ["version", "affected", last_field].map(|field| text(&row[field])))
+        .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+        .collect();
+    if rows.is_empty() {
+        Value::Null
+    } else {
+        json!({"headers": ["Version", "Affected", last_header], "rows": rows})
+    }
 }
 
 fn table_from_objects(value: &Value) -> Value {
@@ -500,8 +573,22 @@ fn date(value: &Value) -> String {
     text(value).split('T').next().unwrap_or("").to_owned()
 }
 
+fn news_excerpt(value: &str) -> String {
+    const MAX_CHARS: usize = 280;
+    let Some((boundary, _)) = value.char_indices().nth(MAX_CHARS) else {
+        return value.to_owned();
+    };
+    let prefix = &value[..boundary];
+    let end = prefix
+        .rfind(char::is_whitespace)
+        .filter(|position| *position > boundary / 2)
+        .unwrap_or(boundary);
+    format!("{}…", prefix[..end].trim_end())
+}
+
 pub fn template_name(source: &str) -> &'static str {
     match source {
+        "bleepingcomputer" | "the_hacker_news" => "newsletters/cybersecurity_news.html",
         "github_advisory" => "newsletters/github_advisory.html",
         "hpe" => "newsletters/hpe.html",
         "nvd" => "newsletters/nvd.html",
@@ -511,6 +598,15 @@ pub fn template_name(source: &str) -> &'static str {
 }
 
 pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
+    normalize_with_email_settings(document, source, config, &Value::Null)
+}
+
+pub(crate) fn normalize_with_email_settings(
+    document: &Value,
+    source: &str,
+    config: &Value,
+    email_settings: &Value,
+) -> Value {
     let null = Value::Null;
     let details = document
         .get("details")
@@ -630,6 +726,8 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
         &["related_links", "related_link"],
     );
     let mut show_severity = true;
+    let mut impacts = vec![];
+    let mut show_impacts = false;
     let mut show_affected = true;
     let mut show_recommendations = true;
     let mut table = Value::Null;
@@ -660,10 +758,14 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
     }
     match source {
         "avd" => {
-            affected = joined(
+            let software = joined(
                 &details["affected_software"],
                 &["vendor", "product", "version", "impact"],
-            )
+            );
+            affected = [software, values(&details["impact_range"]), affected]
+                .into_iter()
+                .find(|items| !items.is_empty())
+                .unwrap_or_default();
         }
         "cisco" => {
             if !text(&details["summary"]).is_empty() {
@@ -720,6 +822,9 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             }
             affected = values(&details["affected_products"]);
             reference_values = values(&details["reference_links"]);
+            show_severity = !severity.is_empty();
+            show_affected = !affected.is_empty();
+            show_recommendations = !recommendations.is_empty();
             for (key, value) in [
                 ("published", json!(date(&document["published_at"]))),
                 ("updated", json!(date(&document["updated_at"]))),
@@ -867,12 +972,32 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             related_values = values(&details["related_links"]);
         }
         "huawei_sa" => {
-            show_affected = false;
-            affected.clear();
+            affected = all(details, document, &["affected_products"]);
+            show_affected = !affected.is_empty();
+            impacts = values(&details["impact_description"]);
+            show_impacts = !impacts.is_empty();
         }
         "govcert" | "infosec" => {
             overview = first(details, &null, &["description", "summary"]);
-            severity = values(&details["impact"]);
+            let impact = values(&details["impact"]);
+            severity = if source == "govcert" {
+                let (legacy_rating, descriptions): (Vec<_>, Vec<_>) =
+                    impact.into_iter().partition(|value| {
+                        matches!(value.as_str(), "Critical" | "High" | "Medium" | "Low")
+                    });
+                impacts = descriptions;
+                show_impacts = !impacts.is_empty();
+                [
+                    values(&document["severity"]),
+                    values(&details["severity"]),
+                    legacy_rating,
+                ]
+                .into_iter()
+                .find(|ratings| !ratings.is_empty())
+                .unwrap_or_default()
+            } else {
+                impact
+            };
             affected = values(&details["affected_systems"]);
             recommendations = values(&details["recommendation"]);
             reference_values = values(&details["more_information_links"]);
@@ -881,8 +1006,52 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             affected.clear();
             affected_table = table_from_grid(&details["raw_tables"]);
         }
+        "msrc" => {
+            // The CVRF JSON API encodes descriptions as note type 2.
+            overview = first(details, document, &["description", "summary", "overview"]);
+            if overview.is_empty() {
+                overview = details["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|note| text(&note["type"]) == "2")
+                    .map(|note| text(&note["value"]))
+                    .find(|value| !value.is_empty())
+                    .unwrap_or_default();
+            }
+            if let Some(statuses) = details["product_statuses"].as_array() {
+                // CVRF status 3 is Known Affected.
+                let mut seen = HashSet::new();
+                affected = statuses
+                    .iter()
+                    .filter(|status| text(&status["type"]) == "3")
+                    .flat_map(|status| values(&status["product_names"]))
+                    .filter(|product| seen.insert(product.clone()))
+                    .collect();
+            }
+            let mut seen: HashSet<_> = recommendations.iter().cloned().collect();
+            recommendations.extend(
+                list_field(&details["remediations"], "description")
+                    .into_iter()
+                    .filter(|item| seen.insert(item.clone())),
+            );
+            reference_values.extend(list_field(&details["remediations"], "url"));
+            // CVRF threat type 0 describes the impact.
+            let mut seen = HashSet::new();
+            impacts = details["threats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|threat| text(&threat["type"]) == "0")
+                .flat_map(|threat| values(&threat["description"]))
+                .filter(|impact| seen.insert(impact.clone()))
+                .collect();
+            show_impacts = !impacts.is_empty();
+        }
         "paloalto" => {
             affected = values(&details["products"]);
+            affected_table =
+                version_status_table(&details["product_status"], "unaffected", "Unaffected");
             recommendations = values(&json!([details["solution"], details["workarounds"]]));
         }
         "splunk" => {
@@ -896,8 +1065,26 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             }
             affected_table = splunk::product_status(details);
         }
-        "the_hacker_news" => {
-            overview = first(details, &null, &["content", "summary"]);
+        "bleepingcomputer" | "the_hacker_news" => {
+            let publisher = crate::source_categories::display_name(source);
+            let content = first(details, document, &["content", "summary"]);
+            if !content.is_empty() {
+                overview = content;
+            }
+            let summary = first(details, document, &["summary"]);
+            let excerpt = if summary.is_empty() {
+                &overview
+            } else {
+                &summary
+            };
+            let article_url = document["source"]["detail_url"]
+                .as_str()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .filter(|url| url.scheme() == "https" && url.has_host())
+                .map(|url| url.to_string());
+            extras.insert("publisher".into(), json!(publisher));
+            extras.insert("article_excerpt".into(), json!(news_excerpt(excerpt)));
+            extras.insert("article_url".into(), json!(article_url));
             severity.clear();
             show_severity = false;
             affected.clear();
@@ -911,11 +1098,16 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
                 .map(|line| json!({"kind":"paragraph", "text":line}))
                 .collect();
             extras.insert("overview_blocks".into(), json!(blocks));
+            let published = &document["published_at"];
+            let updated = &document["updated_at"];
             let rows: Vec<Value> = [
                 ("Author", &details["author"]),
                 ("Topics", &details["categories"]),
-                ("Published (UTC)", &document["published_at"]),
-                ("Updated (UTC)", &document["updated_at"]),
+                ("Published (UTC)", published),
+                (
+                    "Updated (UTC)",
+                    if updated != published { updated } else { &null },
+                ),
             ]
             .into_iter()
             .filter_map(|(label, value)| {
@@ -971,23 +1163,8 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             affected.clear();
             recommendations.clear();
             show_recommendations = false;
-            if let Some(rows) = details["affected_products"].as_array() {
-                let body: Vec<Vec<String>> = rows
-                    .iter()
-                    .map(|r| {
-                        vec![
-                            text(&r["version"]),
-                            text(&r["affected"]),
-                            text(&r["solution"]),
-                        ]
-                    })
-                    .filter(|r| r.iter().any(|s| !s.is_empty()))
-                    .collect();
-                if !body.is_empty() {
-                    affected_table =
-                        json!({"headers":["Version","Affected","Solution"],"rows":body});
-                }
-            }
+            affected_table =
+                version_status_table(&details["affected_products"], "solution", "Solution");
             reference_values = values(&json!([details["cvrf_url"], details["csaf_url"]]));
         }
         "qianxin" => {
@@ -1209,7 +1386,7 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
         .into_iter()
         .filter(|v| !references.contains(v))
         .collect();
-    let cves = cves(&all(
+    let mut cves = cves(&all(
         details,
         document,
         &[
@@ -1220,9 +1397,18 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
             "vulnerability_identifiers",
         ],
     ));
+    let primary_cve = if source == "nvd" {
+        nvd_cve_id(document, details, &cves)
+    } else {
+        None
+    };
+    if let Some(id) = &primary_cve
+        && cves.first() != Some(id)
+    {
+        cves.retain(|other| other != id);
+        cves.insert(0, id.clone());
+    }
     let mut score = cvss_string(document, details);
-    let mut impacts = vec![];
-    let mut show_impacts = false;
     if source == "hkcert" {
         impacts = values(&details["impact"]);
         severity = values(&details["risk_level"]);
@@ -1244,8 +1430,12 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
         labels["overview"] = json!("Article:");
         labels["affected"] = json!("Targeted technologies:");
     }
-    if source == "the_hacker_news" {
-        labels["overview"] = json!("Article:");
+    if matches!(source, "bleepingcomputer" | "the_hacker_news") {
+        labels["overview"] = json!(if source == "bleepingcomputer" {
+            "Summary:"
+        } else {
+            "Article:"
+        });
         score.clear();
     }
     if title.is_empty() {
@@ -1254,34 +1444,24 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
     if overview.is_empty() {
         overview = "No overview was provided in the source record.".into();
     }
-    let order: Vec<String> = config
-        .pointer(&format!("/sources/{source}/fields"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            let mut seen = HashSet::new();
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .filter(|s| ORDER.contains(s) && seen.insert(*s))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|| ORDER.iter().map(|s| s.to_string()).collect());
-    let subject = config
-        .pointer("/common/subject")
-        .and_then(Value::as_str)
+    let order = field_order(source, config);
+    let custom = |field| email_settings.get(field).and_then(Value::as_str);
+    let shared = |field: &str| config["common"][field].as_str();
+    let subject = custom("subject")
+        .or_else(|| shared("subject"))
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Security newsletter: {{title}}")
-        .replace("{{title}}", &title)
+        .unwrap_or(DEFAULT_SUBJECT)
+        .replace("{{title}}", primary_cve.as_deref().unwrap_or(&title))
         .replace("{{collection}}", source)
         .replace("{{source_collection}}", source);
-    let footer = config
-        .pointer("/common/footer")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let footer = custom("footer")
+        .or_else(|| shared("footer").filter(|s| !s.is_empty()))
         .unwrap_or_else(|| labels["footer"].as_str().unwrap_or(""));
+    let extra = custom("extra").or_else(|| shared("extra")).unwrap_or("");
     let template_key = if matches!(
         source,
         "avd"
+            | "bleepingcomputer"
             | "cisco"
             | "cnnvd"
             | "cnvd"
@@ -1309,7 +1489,12 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
     } else {
         "generic"
     };
-    let mut result = json!({"template_key":template_key,"language":if chinese {"zh-Hans"} else {"en"},"labels":labels,"title":title,"subject":subject,"collection":source,"overview":overview,"severity":severity,"cvss":score,"impacts":impacts,"affected":affected,"recommendations":recommendations,"references":references,"related_links":related_links,"cves":cves,"table":table,"affected_table":affected_table,"show_severity":show_severity,"show_impacts":show_impacts,"show_affected":show_affected,"show_recommendations":show_recommendations,"field_order":order,"extra":config.pointer("/common/extra").and_then(Value::as_str).unwrap_or(""),"footer":footer});
+    let digest_category = if crate::source_categories::is_news(source) {
+        "Cybersecurity news"
+    } else {
+        "Security advisories"
+    };
+    let mut result = json!({"template_key":template_key,"digest_category":digest_category,"language":if chinese {"zh-Hans"} else {"en"},"labels":labels,"title":title,"subject":subject,"collection":source,"overview":overview,"severity":severity,"cvss":score,"impacts":impacts,"affected":affected,"recommendations":recommendations,"references":references,"related_links":related_links,"cves":cves,"table":table,"affected_table":affected_table,"show_severity":show_severity,"show_impacts":show_impacts,"show_affected":show_affected,"show_recommendations":show_recommendations,"field_order":order,"extra":extra,"footer":footer});
     for (key, value) in extras {
         result[&key] = value;
     }
@@ -1319,6 +1504,204 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_advisory(source: &str, newsletter: &Value) -> String {
+        let environment =
+            crate::view::environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        environment
+            .get_template(template_name(source))
+            .unwrap()
+            .render(json!({"newsletter": newsletter}))
+            .unwrap()
+    }
+
+    #[test]
+    fn avd_uses_the_impact_range_when_the_software_table_is_absent() {
+        let mut document = json!({"details": {"impact_range": ["Gateway 1.0", "Gateway 1.1"]}});
+        let email = normalize(&document, "avd", &json!({}));
+        assert_eq!(email["affected"], json!(["Gateway 1.0", "Gateway 1.1"]));
+        assert!(render_advisory("avd", &email).contains("<li>Gateway 1.0</li>"));
+
+        document["details"]["affected_software"] =
+            json!([{"product": "Gateway", "version": "1.0"}]);
+        assert_eq!(
+            normalize(&document, "avd", &json!({}))["affected"],
+            json!(["Gateway 1.0"])
+        );
+    }
+
+    #[test]
+    fn huawei_renders_advisory_page_fields_and_accepts_older_api_records() {
+        let document = json!({
+            "severity": "High",
+            "details": {
+                "summary": "Gateway advisory",
+                "affected_products": "Gateway <edge>\n1.0\n1.1",
+                "impact_description": "An affected service may stop responding.",
+                "solution": "Apply version 1.1.",
+                "reference_links": ["https://support.huawei.com/example"],
+                "cvss_score": 7.5
+            }
+        });
+        let email = normalize(&document, "huawei_sa", &json!({}));
+        let html = render_advisory("huawei_sa", &email);
+        assert!(html.contains("Gateway &lt;edge&gt;<br>\n1.0<br>\n1.1"));
+        assert!(html.contains("An affected service may stop responding."));
+        assert!(html.contains("Apply version 1.1."));
+        assert!(html.contains("CVSS：</b> 7.5"));
+        assert!(html.contains("href=\"https:&#x2f;&#x2f;support.huawei.com&#x2f;example\""));
+
+        let older = normalize(
+            &json!({"details": {"summary": "Earlier API advisory", "vul": [{"cveId": "CVE-2026-1234"}]}}),
+            "huawei_sa",
+            &json!({}),
+        );
+        assert_eq!(older["show_affected"], false);
+        assert_eq!(older["show_impacts"], false);
+    }
+
+    #[test]
+    fn msrc_email_uses_affected_products_and_patches_from_cvrf() {
+        let mut document = json!({
+            "severity": "Important",
+            "details": {
+                "notes": [{"type": "2", "value": ""}, {"type": 2, "value": "A source description."}],
+                "product_statuses": [
+                    {"type": "3", "product_names": ["Affected edition", "Affected edition"]},
+                    {"type": 4, "product_names": ["Other edition"]}
+                ],
+                "remediations": [{"type": "2", "description": "Install the security update.",
+                    "url": "https://catalog.update.microsoft.com/example"}],
+                "threats": [{"type": 0, "description": "Denial of service"}],
+                "cvss": [{"base_score": "7.5", "vector": "CVSS:3.1/AV:N"}]
+            }
+        });
+        let email = normalize(&document, "msrc", &json!({}));
+        assert_eq!(email["overview"], "A source description.");
+        assert_eq!(email["affected"], json!(["Affected edition"]));
+        assert_eq!(email["impacts"], json!(["Denial of service"]));
+        assert_eq!(email["severity"], json!(["Important"]));
+        let html = render_advisory("msrc", &email);
+        assert!(html.contains("Install the security update."));
+        assert!(
+            html.contains("href=\"https:&#x2f;&#x2f;catalog.update.microsoft.com&#x2f;example\"")
+        );
+        assert!(html.contains("CVSS:3.1&#x2f;AV:N (7.5)"));
+
+        document["details"]["notes"] = json!([]);
+        let without_description = normalize(&document, "msrc", &json!({}));
+        assert_eq!(
+            without_description["overview"],
+            "No overview was provided in the source record."
+        );
+    }
+
+    #[test]
+    fn paloalto_email_renders_affected_and_unaffected_versions() {
+        let mut document = json!({"details": {
+            "products": ["PAN-OS 11.2"],
+            "product_status": [{"version": "PAN-OS 11.2", "affected": "< 11.2.4\n< 11.2.5", "unaffected": "11.2.5"}, {}],
+            "solution": "Upgrade to the applicable fixed version."
+        }});
+        let email = normalize(&document, "paloalto", &json!({}));
+        assert_eq!(email["affected_table"]["rows"].as_array().unwrap().len(), 1);
+        let html = render_advisory("paloalto", &email);
+        assert!(html.contains("<th>Version</th><th>Affected</th><th>Unaffected</th>"));
+        assert!(html.contains("<td>&lt; 11.2.4<br>\n&lt; 11.2.5</td><td>11.2.5</td>"));
+        assert!(html.contains("Upgrade to the applicable fixed version."));
+
+        document["details"]["product_status"] = Value::Null;
+        let older = normalize(
+            &document,
+            "paloalto",
+            &json!({"sources":{"paloalto":{"fields":["affected"]}}}),
+        );
+        assert!(older["affected_table"].is_null());
+        assert_eq!(older["field_order"], json!(["affected"]));
+        assert!(render_advisory("paloalto", &older).contains("<li>PAN-OS 11.2</li>"));
+    }
+
+    #[test]
+    fn govcert_email_displays_the_rating_and_impact_separately() {
+        let environment =
+            crate::view::environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        let template = environment.get_template(template_name("govcert")).unwrap();
+        for rating in ["Critical", "High", "Medium", "Low"] {
+            let document = json!({
+                "title": "GovCERT security alert",
+                "severity": rating,
+                "details": {"severity": "Medium", "impact": "An affected service could stop responding."},
+            });
+            let newsletter = normalize(&document, "govcert", &json!({}));
+            assert_eq!(newsletter["severity"], json!([rating]));
+            assert_eq!(
+                newsletter["impacts"],
+                json!(["An affected service could stop responding."])
+            );
+            let html = template.render(json!({"newsletter": newsletter})).unwrap();
+            assert!(html.contains(&format!("<b>Severity:</b></p>\n    <ul><li>{rating}</li>")));
+            assert!(html.contains(
+                "<b>Impacts:</b></p>\n    <ul><li>An affected service could stop responding.</li>"
+            ));
+        }
+
+        let older = normalize(
+            &json!({"details": {"severity": "High"}}),
+            "govcert",
+            &json!({}),
+        );
+        assert_eq!(older["severity"], json!(["High"]));
+        let unrated = normalize(
+            &json!({"details": {"impact": "Service interruption", "metrics": {"severity": "Low"}}}),
+            "govcert",
+            &json!({}),
+        );
+        assert_eq!(unrated["severity"], json!([]));
+    }
+
+    #[test]
+    fn nvd_subject_uses_the_common_pattern_and_primary_cve_id() {
+        let document = json!({
+            "code": "2026-12345",
+            "title": "A description mentioning CVE-2026-67890",
+            "cve_ids": ["CVE-2026-67890", "CVE-2026-12345"],
+        });
+        let config = json!({"common": {"subject": "{{collection}} advisory: {{title}}"}});
+        let nvd = normalize(&document, "nvd", &config);
+        assert_eq!(nvd["subject"], "nvd advisory: CVE-2026-12345");
+        assert_eq!(nvd["title"], document["title"]);
+        assert_eq!(nvd["cves"], json!(["CVE-2026-12345", "CVE-2026-67890"]));
+        assert_eq!(
+            normalize(&document, "nvd", &json!({}))["subject"],
+            "Security newsletter: CVE-2026-12345"
+        );
+        assert_eq!(
+            normalize(&document, "cve", &config)["subject"],
+            "cve advisory: A description mentioning CVE-2026-67890"
+        );
+    }
+
+    #[test]
+    fn nvd_subject_supports_legacy_records() {
+        let config = json!({"common": {"subject": "Advisory: {{title}}"}});
+        for (document, subject) in [
+            (json!({"_id": "nvd:2026-12345"}), "Advisory: CVE-2026-12345"),
+            (
+                json!({"details": {"cve_id": "cve-2026-12345"}}),
+                "Advisory: CVE-2026-12345",
+            ),
+            (
+                json!({"cve_ids": ["CVE-2026-12345"]}),
+                "Advisory: CVE-2026-12345",
+            ),
+            (
+                json!({"code": "SVD-2026-12345", "title": "Advisory title"}),
+                "Advisory: Advisory title",
+            ),
+        ] {
+            assert_eq!(normalize(&document, "nvd", &config)["subject"], subject);
+        }
+    }
 
     #[test]
     fn source_specific_fields_are_preserved() {

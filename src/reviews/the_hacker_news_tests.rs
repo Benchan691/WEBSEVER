@@ -109,6 +109,7 @@ async fn the_hacker_news_search_selection_and_subscription_matching() {
         &state,
         &profile,
         now - chrono::Duration::hours(1),
+        None,
         100,
     )
     .await
@@ -118,7 +119,7 @@ async fn the_hacker_news_search_selection_and_subscription_matching() {
         batch
             .items
             .iter()
-            .all(|item| item["source_collection"] == "the_hacker_news")
+            .all(|item| item.source == "the_hacker_news")
     );
     database.drop().await.unwrap();
 }

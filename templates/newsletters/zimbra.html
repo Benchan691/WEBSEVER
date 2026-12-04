@@ -19,7 +19,7 @@
 </head>
 <body>
     <p>{{ newsletter.labels.greeting }}</p>
-    {% if newsletter.extra %}<div class="template-extra">{{ newsletter.extra }}</div>{% endif %}
+    {% if newsletter.extra %}<div class="template-extra">{{ newsletter.extra|email_note }}</div>{% endif %}
 
     <h1>{{ newsletter.title }}</h1>
     {% if newsletter.subtitle %}<h2>{{ newsletter.subtitle }}</h2>{% endif %}
@@ -70,6 +70,6 @@
     </dl>
     {% endif %}
 
-    <p>{{ newsletter.footer }}</p>
+    {% if newsletter.footer %}<p>{{ newsletter.footer|nl2br }}</p>{% endif %}
 </body>
 </html>

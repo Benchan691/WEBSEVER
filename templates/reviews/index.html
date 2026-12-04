@@ -5,25 +5,10 @@
 {% block content %}
 <div class="container-fluid px-3 px-lg-4">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
-        <div>
-            <h2 class="mb-1"><i class="bi bi-shield-check me-2"></i>{{ t('Vulnerability Reviews') }}</h2>
-            <p class="text-muted mb-0">{{ t('Filter review records and prepare selections for reports.') }}</p>
-        </div>
-        <div class="d-flex flex-wrap align-items-center gap-2">
-            <span id="selected-count" class="badge text-bg-primary"></span>
-            <button id="clear-selection-btn" class="btn btn-outline-danger btn-sm" disabled>
-                <i class="bi bi-x-circle me-1"></i>{{ t('Clear Selection') }}
-            </button>
-            <button id="export-btn" class="btn btn-success btn-sm" disabled>
-                <i class="bi bi-download me-1"></i>{{ t('Export JSON') }}
-            </button>
-            <a id="generate-report-btn" class="btn btn-primary btn-sm disabled" aria-disabled="true" href="{{ url_for('report.reports') }}">
-                <i class="bi bi-stars me-1"></i>{{ t('Generate HTML') }}
-            </a>
-            <button id="refresh-btn" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-arrow-clockwise me-1"></i>{{ t('Refresh') }}
-            </button>
-        </div>
+        <h2 class="mb-0"><i class="bi bi-shield-check me-2"></i>{{ t('Vulnerability Reviews') }}</h2>
+        <button id="refresh-btn" class="btn btn-outline-secondary btn-sm">
+            <i class="bi bi-arrow-clockwise me-1"></i>{{ t('Refresh') }}
+        </button>
     </div>
 
     <form id="global-filter-form" class="card shadow-sm border-0 mb-4 review-filter-card">
@@ -130,23 +115,28 @@
                 <div class="col-12">
                     <div class="review-filter-group">
                         <div class="row g-3 align-items-end">
-                            <div class="col-12 col-lg">
-                                <label for="auto-select-count" class="form-label">{{ t('Auto-select top') }}</label>
-                                <div class="input-group">
-                                    <input id="auto-select-count" type="number" class="form-control" min="1" max="500" value="25" aria-label="{{ t('Number of records to auto-select') }}">
-                                    <button id="auto-select-btn" class="btn btn-outline-primary" type="button">
-                                        <i class="bi bi-magic me-1"></i>{{ t('By importance') }}
-                                    </button>
-                                </div>
-                                <div class="form-text">{{ t('Replaces the current selection using the active filters.') }}</div>
+                            <div class="col-sm-5 col-lg-3">
+                                <label for="report-generation-mode" class="form-label">{{ t('Generation Mode') }}</label>
+                                <select id="report-generation-mode" class="form-select">
+                                    <option value="enriched_weekly" selected>{{ t('Enriched Weekly') }}</option>
+                                    <option value="template">{{ t('Fixed Template') }}</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-7 col-lg" id="report-search-prompt-wrap">
+                                <label for="report-search-prompt" class="form-label">{{ t('Enrichment focus (optional)') }}</label>
+                                <input id="report-search-prompt" class="form-control" maxlength="200">
                             </div>
                             <div class="col-12 col-lg-auto d-flex flex-wrap gap-2">
-                                <button class="btn btn-primary" type="submit">
-                                    <i class="bi bi-search me-1"></i>{{ t('Apply Filter') }}
+                                <button class="btn btn-outline-primary" type="submit">
+                                    <i class="bi bi-search me-1" aria-hidden="true"></i>{{ t('Apply Filter') }}
+                                </button>
+                                <button id="generate-report-btn" type="button" class="btn btn-primary" aria-describedby="generate-report-help">
+                                    <i class="bi bi-stars me-1" aria-hidden="true"></i>{{ t('Generate Report') }}
                                 </button>
                                 <button id="clear-filter-btn" class="btn btn-outline-secondary" type="button">{{ t('Clear') }}</button>
                             </div>
                         </div>
+                        <div id="generate-report-help" class="form-text">{{ t('Generates a report from all records that match the current filters.') }}</div>
                     </div>
                 </div>
             </div>
@@ -160,13 +150,38 @@
         <div class="card-body">
             <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
                 <h5 id="results-title" class="mb-0">{{ t('Review Results') }}</h5>
-                <div class="d-flex align-items-center gap-2">
+                <div class="d-flex flex-wrap align-items-center gap-2">
                     <span id="results-count" class="text-muted small"></span>
-                    <select id="page-size" class="form-select form-select-sm" aria-label="{{ t('Results per page') }}">
+                    <button id="toggle-export-selection" type="button" class="btn btn-outline-secondary btn-sm" aria-expanded="false" aria-controls="export-selection-controls">
+                        {{ t('Select for JSON export') }}
+                    </button>
+                    <select id="page-size" class="form-select form-select-sm w-auto" aria-label="{{ t('Results per page') }}">
                         <option value="25">{{ t('{n} per page', n=25) }}</option>
                         <option value="50">{{ t('{n} per page', n=50) }}</option>
                         <option value="100">{{ t('{n} per page', n=100) }}</option>
                     </select>
+                </div>
+            </div>
+            <div id="export-selection-controls" class="d-none border rounded p-3 mb-3">
+                <div class="d-flex flex-wrap justify-content-between align-items-end gap-3">
+                    <div>
+                        <label for="auto-select-count" class="form-label">{{ t('Auto-select top') }}</label>
+                        <div class="input-group input-group-sm">
+                            <input id="auto-select-count" type="number" class="form-control" min="1" max="500" value="25">
+                            <button id="auto-select-btn" class="btn btn-outline-primary" type="button">
+                                <i class="bi bi-magic me-1" aria-hidden="true"></i>{{ t('By importance') }}
+                            </button>
+                        </div>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span id="selected-count" class="badge text-bg-primary" aria-live="polite"></span>
+                        <button id="clear-selection-btn" class="btn btn-outline-danger btn-sm" type="button" disabled>
+                            <i class="bi bi-x-circle me-1" aria-hidden="true"></i>{{ t('Clear Selection') }}
+                        </button>
+                        <button id="export-btn" class="btn btn-success btn-sm" type="button" disabled>
+                            <i class="bi bi-download me-1" aria-hidden="true"></i>{{ t('Export JSON') }}
+                        </button>
+                    </div>
                 </div>
             </div>
             <div id="results-loading" class="text-center text-muted py-5 d-none">
@@ -220,7 +235,7 @@
             <div class="modal-body">
                 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
                     <span id="related-count" class="text-muted small"></span>
-                    <div class="d-flex gap-2">
+                    <div id="related-export-actions" class="d-flex gap-2 d-none">
                         <button id="related-select-all" type="button" class="btn btn-outline-primary btn-sm">{{ t('Select all') }}</button>
                         <button id="related-clear" type="button" class="btn btn-outline-secondary btn-sm">{{ t('Clear') }}</button>
                     </div>
@@ -230,7 +245,7 @@
                     <table class="table table-hover align-middle related-modal-table">
                         <thead>
                             <tr>
-                                <th scope="col">{{ t('Select') }}</th>
+                                <th id="related-export-heading" scope="col" class="d-none">{{ t('Select') }}</th>
                                 <th scope="col">{{ t('Collection') }}</th>
                                 <th scope="col">{{ t('Code / CVE') }}</th>
                                 <th scope="col">{{ t('Title') }}</th>
@@ -246,18 +261,23 @@
         </div>
     </div>
 </div>
+{% include 'reviews/send-email.html' %}
 {% endblock %}
 {% block script %}
 <script id="page-config" type="application/json">{{ {
     'exportUrl': url_for('review.export_review_documents'),
     'searchUrl': url_for('review.search_review_documents'),
     'autoSelectUrl': url_for('review.auto_select_review_documents'),
+    'createReportUrl': url_for('report.get_report_jobs'),
+    'reportsUrl': url_for('report.reports'),
     'vendorProductImportUrl': url_for('subscription.import_vendor_products'),
     'vendorProductTemplateUrl': url_for('subscription.vendor_product_template'),
     'reviewSources': sources or [],
 }|tojson }}</script>
 <script src="{{ url_for('static', filename='js/shared/collection-picker.js', v='20261120-2') }}"></script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/reviews/copy-news.js', v='20261119-1') }}"></script>
-<script src="{{ url_for('static', filename='js/reviews/index.js', v='20261120-2') }}"></script>
+<script src="{{ url_for('static', filename='js/shared/recipient-inputs.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/send-email.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/copy-news.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/reviews/index.js', v='20261202-export-selection') }}"></script>
 {% endblock %}

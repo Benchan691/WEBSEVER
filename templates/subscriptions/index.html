@@ -12,6 +12,21 @@
         <button id="add-btn" class="btn btn-primary"><i class="bi bi-plus-lg me-1"></i>{{ t('Add Subscription') }}</button>
     </div>
     <div id="message" class="alert d-none"></div>
+    <div class="row g-2 align-items-end mb-3" role="search" aria-label="{{ t('Search subscriptions') }}">
+        <div class="col-12 col-md-4">
+            <label class="form-label" for="subscription-organization-filter">{{ t('Organization') }}</label>
+            <select class="form-select" id="subscription-organization-filter" disabled>
+                <option value="">{{ t('All organizations') }}</option>
+            </select>
+        </div>
+        <div class="col-12 col-md">
+            <label class="form-label" for="subscription-search">{{ t('Search subscriptions') }}</label>
+            <input class="form-control" id="subscription-search" type="search" placeholder="{{ t('Organization, account, or email') }}" disabled>
+        </div>
+        <div class="col-auto">
+            <button id="clear-subscription-filters" class="btn btn-outline-secondary" type="button" disabled>{{ t('Clear filters') }}</button>
+        </div>
+    </div>
     <div class="card shadow-sm border-0 overflow-hidden">
         <div class="table-responsive">
             <table class="table table-hover align-middle mb-0">
@@ -21,6 +36,7 @@
         </div>
         <div id="loading" class="text-center text-muted py-5">{{ t('Loading subscriptions...') }}</div>
         <div id="empty" class="text-center text-muted py-5 d-none">{{ t('No organization members yet.') if is_organization_admin else t('No personal subscription yet. Add your subscription to get started.') if not is_admin else t('No subscriptions yet.') }}</div>
+        <div id="no-matching-subscriptions" class="text-center text-muted py-5 d-none" role="status">{{ t('No subscriptions match your filters.') }}</div>
     </div>
 </div>
 
@@ -56,7 +72,43 @@
                     <div class="col-lg-6">
                         <div class="card h-100"><div class="card-body">
                             <div class="form-check form-switch mb-3"><input id="newsletter-enabled" class="form-check-input" type="checkbox"><label class="form-check-label fw-semibold" for="newsletter-enabled">{{ t('Newsletter feed enabled') }}</label></div>
+                            <div class="form-check form-switch mb-3">
+                                <input id="newsletter-send-updated-news" class="form-check-input" type="checkbox" aria-describedby="newsletter-send-updated-news-help">
+                                <label class="form-check-label" for="newsletter-send-updated-news">{{ t('Send updated news') }}</label>
+                                <div id="newsletter-send-updated-news-help" class="form-text">{{ t('Resend revisions of announcements already delivered through this subscription.') }}</div>
+                            </div>
                             <div id="newsletter-fields"></div>
+                            <details id="newsletter-email-settings" class="border rounded p-3 mt-3">
+                                <summary class="fw-semibold">{{ t('Email Settings') }}</summary>
+                                <div class="mt-3">
+                                    {% for field, label in [('subject', 'Subject line'), ('extra', 'Extra content'), ('footer', 'Footer')] %}
+                                    <div class="mb-3">
+                                        <label class="form-label fw-semibold small mb-1" for="newsletter-email-{{ field }}">{{ t(label) }}</label>
+                                        <div class="form-check mb-1">
+                                            <input id="newsletter-email-{{ field }}-inherit" class="form-check-input" type="checkbox" checked>
+                                            <label class="form-check-label small" for="newsletter-email-{{ field }}-inherit">{{ t('Use shared setting') }}</label>
+                                        </div>
+                                        {% if field == 'subject' %}
+                                        <input id="newsletter-email-subject" class="form-control form-control-sm" type="text" maxlength="180" aria-describedby="newsletter-email-subject-help" disabled>
+                                        <div id="newsletter-email-subject-help" class="form-text">{{ t('Use {{title}} or {{collection}} to insert record details.') }}</div>
+                                        {% else %}
+                                        <textarea id="newsletter-email-{{ field }}" class="form-control form-control-sm" rows="2" aria-describedby="newsletter-email-{{ field }}-help" disabled></textarea>
+                                        <div id="newsletter-email-{{ field }}-help" class="form-text">{{ t('Leave blank to hide this section.') }}</div>
+                                        {% endif %}
+                                    </div>
+                                    {% endfor %}
+                                    <label class="form-label small mb-1" for="newsletter-email-preview-source">{{ t('Preview source') }}</label>
+                                    <div class="d-flex flex-wrap gap-2 align-items-center">
+                                        <select id="newsletter-email-preview-source" class="form-select form-select-sm w-auto"></select>
+                                        <button id="newsletter-email-preview-btn" class="btn btn-outline-primary btn-sm" type="button">{{ t('Preview email') }}</button>
+                                    </div>
+                                    <div id="newsletter-email-preview-status" class="small mt-2 d-none" role="status"></div>
+                                    <div id="newsletter-email-preview" class="mt-2 d-none">
+                                        <p id="newsletter-email-preview-subject" class="small fw-semibold mb-1"></p>
+                                        <iframe id="newsletter-email-preview-frame" class="w-100 rounded border" height="280" sandbox="allow-same-origin" title="{{ t('Newsletter email preview') }}"></iframe>
+                                    </div>
+                                </div>
+                            </details>
                             <hr>
                             <div class="subscription-statistics-panel">
                             <h6 class="fw-semibold mb-3"><i class="bi bi-bar-chart me-2" aria-hidden="true"></i>{{ t('Newsletter delivery statistics') }}</h6>
@@ -91,7 +143,7 @@
                             <div class="row g-2">
                                 <div class="col-md-6"><label class="form-label small">{{ t('Generation mode') }}</label><select id="report-generation-mode" class="form-select"><option value="enriched_weekly">{{ t('Enriched Weekly') }}</option><option value="template">{{ t('Fixed Template') }}</option></select></div>
                                 <div class="col-md-6"><label class="form-label small">{{ t('Language') }}</label><select id="report-language" class="form-select"><option value="en">{{ t('English') }}</option><option value="zh">{{ t('Traditional Chinese') }}</option><option value="ch">{{ t('Simplified Chinese') }}</option></select></div>
-                                <div class="col-12" id="report-search-prompt-wrap"><label class="form-label small" for="report-search-prompt">{{ t('Enrichment search hint (optional)') }}</label><textarea id="report-search-prompt" class="form-control form-control-sm" rows="2" maxlength="200" placeholder="{{ t('e.g. Exchange Server RCE patch guidance') }}"></textarea><div class="form-text">{{ t('Applied per matched CVE during Tavily enrichment. Does not discover new CVEs.') }}</div></div>
+                                <div class="col-12" id="report-search-prompt-wrap"><label class="form-label small" for="report-search-prompt">{{ t('Enrichment focus (optional)') }}</label><textarea id="report-search-prompt" class="form-control form-control-sm" rows="2" maxlength="200" placeholder="{{ t('e.g. Exchange Server RCE patch guidance') }}"></textarea><div class="form-text">{{ t('Guides the AI summary for each matched record.') }}</div></div>
                                 <div class="col-12"><div class="form-check form-switch"><input id="report-schedule-enabled" class="form-check-input" type="checkbox"><label class="form-check-label small" for="report-schedule-enabled">{{ t('Report schedule enabled') }}</label></div></div>
                                 <div class="col-12"><label class="form-label small" for="report-schedule-cron">{{ t('Cron expression (HKT)') }}</label><input id="report-schedule-cron" type="text" class="form-control form-control-sm font-monospace" value="0 9 * * 1" maxlength="128" placeholder="0 9 * * 1" autocomplete="off" spellcheck="false" required><div class="form-text">{{ t('Use five fields: minute hour day-of-month month day-of-week. Example: 0 9 * * 1 runs every Monday at 09:00 HKT. Days of week: 0 = Sunday, 1 = Monday, …, 6 = Saturday.') }}</div></div>
                             </div>
@@ -108,7 +160,9 @@
 <script id="page-config" type="application/json">{{ {
     'subscriptionsUrl': url_for('subscription.get_organization_subscriptions') if is_organization_admin else url_for('subscription.get_subscriptions'),
     'manageSubscriptionsUrl': url_for('subscription.get_subscriptions'),
+    'deleteAccountUrl': url_for('auth.portal_accounts') if is_top_admin else '',
     'previewUrl': url_for('subscription.preview_subscription_report'),
+    'newsletterEmailPreviewUrl': url_for('subscription.preview_newsletter_email'),
     'reviewsUrl': url_for('subscription.get_subscription_collections'),
     'vendorProductImportUrl': url_for('subscription.import_vendor_products'),
     'vendorProductTemplateUrl': url_for('subscription.vendor_product_template'),
@@ -123,5 +177,6 @@
     'accountHubEnabled': true,
 }|tojson }}</script>
 <script src="{{ url_for('static', filename='js/shared/collection-picker.js', v='20260921-1') }}"></script>
-<script src="{{ url_for('static', filename='js/subscriptions/index.js', v='20261030-1') }}"></script>
+<script src="{{ url_for('static', filename='js/shared/recipient-inputs.js', v='20261124-1') }}"></script>
+<script src="{{ url_for('static', filename='js/subscriptions/index.js', v='20261202-account-delete') }}"></script>
 {% endblock %}

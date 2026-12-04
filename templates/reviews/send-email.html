@@ -1,0 +1,41 @@
+<div class="modal fade" id="review-send-email-modal" tabindex="-1" aria-labelledby="review-send-email-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+        <form class="modal-content" data-send-url="{{ url_for('review.send_email') }}">
+            <div class="modal-header">
+                <h5 class="modal-title" id="review-send-email-title">{{ t('Send email') }}</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t('Close') }}"></button>
+            </div>
+            <div class="modal-body">
+                <p id="review-email-record" class="fw-semibold text-break mb-3"></p>
+                <div id="review-send-email-status" class="alert d-none" role="status" aria-live="polite"></div>
+                <fieldset>
+                    <legend class="h6 mb-3">{{ t('Email recipients') }}</legend>
+                    <div class="row g-3">
+                        <div class="col-12" role="group" aria-labelledby="review-email-to-label">
+                            <div id="review-email-to-label" class="form-label">{{ t('To') }}</div>
+                            <div id="review-email-to" class="vstack gap-2"></div>
+                            <button class="btn btn-outline-secondary btn-sm mt-2" type="button" data-add-recipient="to"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>{{ t('Add email recipient') }}</button>
+                            <div class="form-text">{{ t('All notification emails are delivered through SMTP.') }}</div>
+                        </div>
+                        <div class="col-sm-6" role="group" aria-labelledby="review-email-cc-label">
+                            <div id="review-email-cc-label" class="form-label">{{ t('CC recipients (optional)') }}</div>
+                            <div id="review-email-cc" class="vstack gap-2"></div>
+                            <button class="btn btn-outline-secondary btn-sm mt-2" type="button" data-add-recipient="cc"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>{{ t('Add CC recipient') }}</button>
+                        </div>
+                        <div class="col-sm-6" role="group" aria-labelledby="review-email-bcc-label">
+                            <div id="review-email-bcc-label" class="form-label">{{ t('BCC recipients (optional)') }}</div>
+                            <div id="review-email-bcc" class="vstack gap-2"></div>
+                            <button class="btn btn-outline-secondary btn-sm mt-2" type="button" data-add-recipient="bcc"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>{{ t('Add BCC recipient') }}</button>
+                        </div>
+                    </div>
+                </fieldset>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t('Cancel') }}</button>
+                <button type="submit" class="btn btn-primary">
+                    <span class="spinner-border spinner-border-sm me-1 d-none" aria-hidden="true"></span><span class="send-label">{{ t('Send email') }}</span>
+                </button>
+            </div>
+        </form>
+    </div>
+</div>

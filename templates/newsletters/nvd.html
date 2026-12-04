@@ -1,60 +1,16 @@
-<!DOCTYPE html>
-<html lang="{{ newsletter.language }}">
-<head>
-    <meta charset="UTF-8">
-    <title>NVD Security Advisory</title>
-    <style>
-        body { font-family: Tahoma, Arial, sans-serif; font-size: 12px; line-height: 1.5; color: #111; }
-        h1 { text-align: center; font-size: 22px; }
-        h3 { margin: 22px 0 8px; }
-        .metadata dt { font-weight: bold; float: left; clear: left; width: 190px; }
-        .metadata dd { margin-left: 200px; }
-        .source-text { white-space: pre-line; }
-        ul { margin: 8px 0; padding-left: 2em; }
-        a { color: #1a4d8f; word-break: break-all; }
-    </style>
-</head>
-<body>
-    <p>{{ newsletter.labels.greeting }}</p>
+{% extends 'newsletters/generated.html' %}
 
-    <h1>NVD Security Advisory</h1>
+{% block document_title %}{{ newsletter.subject }}{% endblock %}
 
-    {% if newsletter.cves or newsletter.severity or newsletter.cvss or newsletter.published or newsletter.updated or newsletter.vuln_status %}
-    <h3>Vulnerability Information</h3>
-    <dl class="metadata">
-        {% for cve in newsletter.cves %}<dt>CVE ID</dt><dd>{{ cve }}</dd>{% endfor %}
-        {% if newsletter.severity %}<dt>Severity</dt><dd>{{ newsletter.severity|join(', ') }}</dd>{% endif %}
-        {% if newsletter.cvss %}<dt>CVSS</dt><dd>{{ newsletter.cvss }}</dd>{% endif %}
-        {% if newsletter.published %}<dt>Published</dt><dd>{{ newsletter.published }}</dd>{% endif %}
-        {% if newsletter.updated %}<dt>Last Modified</dt><dd>{{ newsletter.updated }}</dd>{% endif %}
-        {% if newsletter.vuln_status %}<dt>Status</dt><dd>{{ newsletter.vuln_status }}</dd>{% endif %}
-    </dl>
-    {% endif %}
-
-    {% if newsletter.overview %}
-    <h3>Description</h3>
-    <div class="source-text">{{ newsletter.overview }}</div>
-    {% endif %}
-
-    {% if newsletter.affected %}
-    <h3>Affected Products</h3>
-    <ul>{% for item in newsletter.affected %}<li>{{ item }}</li>{% endfor %}</ul>
-    {% endif %}
-
-    {% if newsletter.references %}
-    <h3>References</h3>
-    <ul>
-        {% for link in newsletter.references %}<li><a href="{{ link }}" rel="noopener">{{ link }}</a></li>{% endfor %}
-    </ul>
-    {% endif %}
-
-    {% if newsletter.related_links %}
-    <h3>Related Links</h3>
-    <ul>
-        {% for link in newsletter.related_links %}<li><a href="{{ link }}" rel="noopener">{{ link }}</a></li>{% endfor %}
-    </ul>
-    {% endif %}
-
-    <p>{{ newsletter.footer }}</p>
-</body>
-</html>
+{% block source_metadata %}
+<p style="margin:16px 0 8px;font-weight:bold;">NVD Security Advisory</p>
+{% if newsletter.published or newsletter.updated or newsletter.vuln_status %}
+<table style="width:auto;border-collapse:collapse;margin:0 0 16px;" aria-label="NVD record details">
+    <tbody>
+        {% if newsletter.published %}<tr><th scope="row">Published</th><td>{{ newsletter.published }}</td></tr>{% endif %}
+        {% if newsletter.updated %}<tr><th scope="row">Last Modified</th><td>{{ newsletter.updated }}</td></tr>{% endif %}
+        {% if newsletter.vuln_status %}<tr><th scope="row">Status</th><td>{{ newsletter.vuln_status }}</td></tr>{% endif %}
+    </tbody>
+</table>
+{% endif %}
+{% endblock %}

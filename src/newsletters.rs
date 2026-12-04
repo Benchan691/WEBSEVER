@@ -1,9 +1,59 @@
-use crate::{AppState, ReqCtx, db, render, reviews, view};
+use crate::{
+    AppState, ReqCtx, db, mail, newsletter_normalizer::DEFAULT_SUBJECT, reviews, subscriptions,
+    view,
+};
 use axum::{
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header::CONTENT_TYPE},
     response::{Html, IntoResponse, Response},
 };
 use serde_json::{Value, json};
+
+pub(crate) use crate::newsletter_normalizer::normalize_with_email_settings;
+
+pub(crate) fn validate_email_settings(input: &Value) -> Result<Option<Value>, &'static str> {
+    if input.is_null() {
+        return Ok(None);
+    }
+    let mut settings = input
+        .as_object()
+        .ok_or("Newsletter email settings must be an object or null.")?
+        .clone();
+    for (field, value) in &mut settings {
+        if !matches!(field.as_str(), "subject" | "extra" | "footer") {
+            return Err("Newsletter email settings contain an unknown field.");
+        }
+        let value_text = value
+            .as_str()
+            .ok_or("Newsletter email settings must contain text values.")?;
+        if field == "subject" {
+            let subject = value_text.trim();
+            if subject.is_empty()
+                || value_text.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+                || subject.chars().count() > 180
+            {
+                return Err(
+                    "Newsletter subject must be a nonempty single line of up to 180 characters.",
+                );
+            }
+            *value = json!(subject);
+        }
+    }
+    Ok((!settings.is_empty()).then_some(Value::Object(settings)))
+}
+
+pub(crate) fn email_preview_sample(source: &str) -> Value {
+    json!({
+        "title": "Example security advisory",
+        "severity": "High",
+        "cve_ids": ["CVE-2026-12345"],
+        "published_at": "2026-01-01T00:00:00Z",
+        "source": {"provider": source},
+        "details": {
+            "description": "This is a sample advisory for the email preview.",
+            "descriptions": [{"lang":"en","value":"This is a sample advisory for the email preview."}]
+        },
+    })
+}
 
 pub fn normalize(record: &Value, source: &str, config: &Value) -> Value {
     crate::newsletter_normalizer::normalize(record, source, config)
@@ -22,47 +72,115 @@ pub async fn template_config(state: &AppState) -> Value {
     .flatten()
     .map(|v| db::bson_json(&v))
     .unwrap_or(json!({}));
-    let mut output = json!({"common":{"subject":"Security newsletter: {{title}}","extra":"","footer":""},"sources":{}});
-    if let (Some(dst), Some(src)) = (output.as_object_mut(), saved.as_object()) {
-        for (k, v) in src {
-            if k != "_id" {
-                dst.insert(k.clone(), v.clone());
-            }
+    let mut common = saved["common"].as_object().cloned().unwrap_or_default();
+    for (field, fallback) in [("subject", DEFAULT_SUBJECT), ("extra", ""), ("footer", "")] {
+        if common.get(field).and_then(Value::as_str).is_none() {
+            common.insert(field.to_owned(), json!(fallback));
         }
     }
-    output
+    json!({"common":common,"sources":saved["sources"].as_object().cloned().unwrap_or_default()})
 }
-pub async fn preview(
+
+pub(crate) fn render_html(
     state: &AppState,
-    ctx: &ReqCtx,
     source: &str,
-    id: &str,
-    config: Option<Value>,
-) -> Response {
+    newsletter: &Value,
+) -> Result<String, minijinja::Error> {
+    let html = state
+        .templates
+        .get_template(template_name(source))?
+        .render(json!({"newsletter":newsletter}))?;
+    if html.trim().is_empty() {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "Newsletter template rendered an empty email.",
+        ));
+    }
+    Ok(html)
+}
+
+pub async fn preview(state: &AppState, source: &str, id: &str, config: Option<Value>) -> Response {
     let Some(document) = reviews::resolve(state, source, id).await else {
         return view::error(
             StatusCode::NOT_FOUND,
             "Newsletter source document not found.",
         );
     };
-    let record = db::news_json(&document);
-    let source = record
-        .pointer("/source/provider")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("unknown");
+    let source = reviews::document_source(&document);
     let config = match config {
         Some(v) => v,
         None => template_config(state).await,
     };
-    let newsletter = normalize(&record, source, &config);
-    render(
-        state,
-        ctx,
-        template_name(source),
-        json!({"newsletter":newsletter}),
-    )
+    let newsletter = normalize(&db::news_json(&document), &source, &config);
+    match render_html(state, &source, &newsletter) {
+        Ok(html) => Html(html).into_response(),
+        Err(error) => {
+            tracing::error!(%source, %id, %error, "Unable to render newsletter preview");
+            view::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to render the newsletter preview.",
+            )
+        }
+    }
 }
+
+pub(crate) async fn send_review_email(state: &AppState, ctx: &ReqCtx) -> Response {
+    let is_json = ctx
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return view::error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Send email requests must use JSON.",
+        );
+    }
+    let selection_id = ctx.json["selection_id"].as_str().unwrap_or("").trim();
+    if selection_id.is_empty() {
+        return view::error(StatusCode::BAD_REQUEST, "A review record is required.");
+    }
+    let recipients = match subscriptions::recipients(&ctx.json) {
+        Ok(recipients) => recipients,
+        Err(error) => return view::error(StatusCode::BAD_REQUEST, &error),
+    };
+    let copies = match subscriptions::copy_recipients(&ctx.json) {
+        Ok(copies) => copies,
+        Err(error) => return view::error(StatusCode::BAD_REQUEST, &error),
+    };
+    let Some(document) =
+        reviews::resolve(state, &state.cfg.vulnerabilities_collection, selection_id).await
+    else {
+        return view::error(StatusCode::NOT_FOUND, "Selected document was not found.");
+    };
+    let source = reviews::document_source(&document);
+    let config = template_config(state).await;
+    let newsletter = normalize(&db::news_json(&document), &source, &config);
+    let subject = newsletter["subject"]
+        .as_str()
+        .unwrap_or("Security newsletter");
+    let html = match render_html(state, &source, &newsletter) {
+        Ok(html) => html,
+        Err(error) => {
+            tracing::error!(%source, %selection_id, %error, "Unable to render review email");
+            return view::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to render the review email.",
+            );
+        }
+    };
+    if let Err(error) = mail::send_group(state, &recipients, &copies, subject, &html).await {
+        tracing::error!(%source, %selection_id, %error, "Review email delivery failed");
+        return view::error(
+            StatusCode::BAD_GATEWAY,
+            "Email delivery could not be confirmed.",
+        );
+    }
+    tracing::info!(%source, %selection_id, user_id = ?ctx.user_id(), "Review email sent");
+    view::json_response(StatusCode::OK, json!({"sent": true}))
+}
+
 pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
     if matches!(ctx.path.as_str(), "/en" | "/zh" | "/cn") && ctx.method == Method::GET {
         let name = format!("news_{}.html", &ctx.path[1..]);
@@ -113,7 +231,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                         .unwrap_or_else(|_| std::borrow::Cow::Borrowed(source));
                     let decoded =
                         urlencoding::decode(id).unwrap_or_else(|_| std::borrow::Cow::Borrowed(id));
-                    return Some(preview(state, ctx, &decoded_source, &decoded, None).await);
+                    return Some(preview(state, &decoded_source, &decoded, None).await);
                 }
             }
         }

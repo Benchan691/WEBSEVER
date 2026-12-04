@@ -1,4 +1,8 @@
-use crate::{AppState, ReqCtx, db, newsletter_normalizer, render, vendor_matcher, view};
+use crate::{
+    AppState, ReqCtx, db, newsletter_normalizer, render,
+    source_categories::{self, NEWS_PROVIDERS, is_news},
+    vendor_matcher, view,
+};
 use axum::{
     http::{Method, StatusCode},
     response::Response,
@@ -9,9 +13,10 @@ use mongodb::bson::{Bson, Document, doc};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 #[cfg(test)]
-mod search_tests;
+pub(crate) mod search_tests;
 
 #[cfg(test)]
 mod the_hacker_news_tests;
@@ -62,7 +67,11 @@ async fn source_options(state: &AppState) -> Vec<String> {
             Vec::new()
         }
     };
+    if let Ok(catalog) = crate::subscriptions::source_providers(state).await {
+        sources.extend(catalog);
+    }
     sources.sort_unstable();
+    sources.dedup();
     sources
 }
 
@@ -84,9 +93,10 @@ pub(crate) fn valid_collection_name(state: &AppState, name: &str) -> bool {
 }
 
 pub(crate) fn document_source(document: &Document) -> String {
-    db::bson_json(document)
-        .pointer("/source/provider")
-        .and_then(Value::as_str)
+    document
+        .get_document("source")
+        .ok()
+        .and_then(|source| source.get_str("provider").ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("unknown")
         .to_owned()
@@ -139,58 +149,80 @@ fn parse_review_datetime(value: &str) -> Option<DateTime<Utc>> {
         })
 }
 
-fn filter_arg(ctx: &ReqCtx, key: &str) -> String {
-    if ctx.method == Method::GET {
-        return ctx.arg(key);
-    }
-    ctx.json
-        .get(key)
-        .and_then(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| value.as_i64().map(|number| number.to_string()))
-                .or_else(|| value.as_u64().map(|number| number.to_string()))
-                .or_else(|| value.as_bool().map(|value| value.to_string()))
-        })
-        .unwrap_or_default()
+#[derive(Clone, Copy)]
+enum FilterInput<'a> {
+    Query(&'a ReqCtx),
+    Json(&'a Value),
 }
 
-fn filter_args(ctx: &ReqCtx, key: &str) -> Vec<String> {
-    if ctx.method == Method::GET {
-        return ctx.args(key);
-    }
-    match ctx.json.get(key) {
-        Some(Value::Array(values)) => values
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        Some(Value::String(value)) if !value.trim().is_empty() => vec![value.clone()],
-        _ => Vec::new(),
-    }
-}
-
-fn optional_vendor_product_filter(ctx: &ReqCtx) -> Result<Option<Value>, String> {
-    let value = if ctx.method == Method::GET {
-        let raw = ctx.arg("vendor_product_filter");
-        if raw.trim().is_empty() {
-            Value::Null
+impl<'a> From<&'a ReqCtx> for FilterInput<'a> {
+    fn from(ctx: &'a ReqCtx) -> Self {
+        if ctx.method == Method::GET {
+            Self::Query(ctx)
         } else {
-            serde_json::from_str::<Value>(&raw)
-                .map_err(|_| "Vendor/product CSV filter is invalid JSON.".to_owned())?
+            Self::Json(&ctx.json)
         }
-    } else {
-        ctx.json
+    }
+}
+
+impl FilterInput<'_> {
+    fn arg(self, key: &str) -> String {
+        match self {
+            Self::Query(ctx) => ctx.arg(key),
+            Self::Json(data) => data
+                .get(key)
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|number| number.to_string()))
+                        .or_else(|| value.as_u64().map(|number| number.to_string()))
+                        .or_else(|| value.as_bool().map(|value| value.to_string()))
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn args(self, key: &str) -> Vec<String> {
+        match self {
+            Self::Query(ctx) => ctx.args(key),
+            Self::Json(data) => match data.get(key) {
+                Some(Value::Array(values)) => values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                Some(Value::String(value)) if !value.trim().is_empty() => vec![value.clone()],
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+fn optional_vendor_product_filter<'a>(
+    input: impl Into<FilterInput<'a>>,
+) -> Result<Option<Value>, String> {
+    let value = match input.into() {
+        FilterInput::Query(ctx) => {
+            let raw = ctx.arg("vendor_product_filter");
+            if raw.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str::<Value>(&raw)
+                    .map_err(|_| "Vendor/product CSV filter is invalid JSON.".to_owned())?
+            }
+        }
+        FilterInput::Json(data) => data
             .get("vendor_product_filter")
             .cloned()
-            .unwrap_or(Value::Null)
+            .unwrap_or(Value::Null),
     };
     vendor_matcher::validate(&value)?;
     Ok((value.get("enabled") == Some(&Value::Bool(true))).then_some(value))
 }
 
-fn filter(ctx: &ReqCtx) -> Result<Document, String> {
+fn filter<'a>(input: impl Into<FilterInput<'a>>) -> Result<Document, String> {
+    let input = input.into();
     let mut clauses = Vec::<Bson>::new();
     for (arg, fields) in [
         (
@@ -220,12 +252,12 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
             ][..],
         ),
     ] {
-        let value = filter_arg(ctx, arg);
+        let value = input.arg(arg);
         if !value.trim().is_empty() {
             clauses.push(Bson::Document(doc! {"$or": fields.iter().map(|field| regex_clause(field, value.trim())).collect::<Vec<_>>() }));
         }
     }
-    let search = filter_arg(ctx, "search");
+    let search = input.arg("search");
     if !search.trim().is_empty() {
         let fields = [
             "_id",
@@ -261,6 +293,7 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
             "details.targeted_technologies",
             "details.source_status",
             "details.author",
+            "details.categories",
             "details.affected.vendor",
             "details.affected.product",
             "details.affected.packageName",
@@ -282,7 +315,7 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
         .flat_map(|term| fields.iter().map(move |field| regex_clause(field, term)))
         .collect::<Vec<_>>() }));
     }
-    let statuses = filter_args(ctx, "status");
+    let statuses = input.args("status");
     if statuses
         .iter()
         .any(|s| !matches!(s.as_str(), "Critical" | "High" | "Medium" | "Low"))
@@ -290,9 +323,7 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
         return Err("Severity must be Critical, High, Medium, or Low.".into());
     }
     let include_unknown = matches!(
-        filter_arg(ctx, "include_unknown")
-            .to_ascii_lowercase()
-            .as_str(),
+        input.arg("include_unknown").to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     );
     let accepted = if statuses.is_empty() && !include_unknown {
@@ -308,10 +339,10 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
             .iter()
             .map(|value| regex_clause("severity", value))
             .collect::<Vec<_>>();
-        // Wiz incidents participate regardless of severity selections.
-        severity.push(Bson::Document(doc! {"source.provider":"wiz"}));
-        // Editorial articles do not have a source severity rating.
-        severity.push(Bson::Document(doc! {"source.provider":"the_hacker_news"}));
+        // Editorial sources carry no advisory severity rating.
+        severity.push(Bson::Document(
+            doc! {"source.provider":{"$in":NEWS_PROVIDERS.to_vec()}},
+        ));
         if include_unknown {
             severity.extend([
                 Bson::Document(doc! {"severity":{"$exists":false}}),
@@ -321,11 +352,12 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
         }
         clauses.push(Bson::Document(doc! {"$or": severity}));
     }
-    let source = filter_arg(ctx, "source");
+    let source = input.arg("source");
     if !source.trim().is_empty() {
         clauses.push(regex_clause("source.provider", source.trim()));
     }
-    let source_providers = filter_args(ctx, "source_provider")
+    let source_providers = input
+        .args("source_provider")
         .into_iter()
         .map(|source| source.trim().to_owned())
         .filter(|source| !source.is_empty())
@@ -335,7 +367,7 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
             doc! {"source.provider":{"$in":source_providers}},
         ));
     }
-    let window = filter_arg(ctx, "time_window");
+    let window = input.arg("time_window");
     let now = Utc::now();
     let hong_kong = FixedOffset::east_opt(8 * 3600).unwrap();
     let bounds = match window.as_str() {
@@ -355,8 +387,8 @@ fn filter(ctx: &ReqCtx) -> Result<Document, String> {
         "7d" => Some((now - chrono::Duration::days(7), now)),
         "30d" => Some((now - chrono::Duration::days(30), now)),
         "custom" => {
-            let start = parse_review_datetime(&filter_arg(ctx, "start"));
-            let end = parse_review_datetime(&filter_arg(ctx, "end"));
+            let start = parse_review_datetime(&input.arg("start"));
+            let end = parse_review_datetime(&input.arg("end"));
             if start.is_none_or(|start| end.is_none_or(|end| start >= end)) {
                 return Err("Custom scrape time requires a valid start before end.".into());
             }
@@ -409,33 +441,36 @@ fn severity(document: &Document) -> String {
     "Unknown".into()
 }
 pub(crate) fn cve_id(document: &Document) -> String {
-    let value = db::bson_json(document);
-    if matches!(
-        value.pointer("/source/provider").and_then(Value::as_str),
-        Some("wiz" | "the_hacker_news")
-    ) {
+    if is_news(&document_source(document)) {
         // News identifiers are not CVEs, even when their numeric groups resemble one.
-        let re = Regex::new(r"(?i)^CVE-\d{4}-\d{4,}$").unwrap();
-        return value["cve_ids"]
-            .as_array()
+        static CVE_ID: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^CVE-[0-9]{4}-[0-9]{4,}$").unwrap());
+        return document
+            .get_array("cve_ids")
+            .ok()
             .into_iter()
             .flatten()
-            .filter_map(Value::as_str)
-            .find(|id| re.is_match(id))
+            .filter_map(Bson::as_str)
+            .find(|id| CVE_ID.is_match(id))
             .map(str::to_ascii_uppercase)
             .unwrap_or_default();
     }
-    let re = Regex::new(r"(?i)\b(?:CVE-)?(\d{4}-\d{4,})\b").unwrap();
+    cve_id_from_value(&db::bson_json(document))
+}
+
+pub(crate) fn cve_id_from_value(value: &Value) -> String {
+    static CVE_IN_TEXT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:CVE-)?(\d{4}-\d{4,})\b").unwrap());
     for key in ["code", "_id", "title", "cve", "cve_ids"] {
         if let Some(v) = value.get(key) {
-            if let Some(caps) = re.captures(&flatten(v)) {
+            if let Some(caps) = CVE_IN_TEXT.captures(&flatten(v)) {
                 return format!("CVE-{}", caps.get(1).unwrap().as_str().to_uppercase());
             }
         }
     }
     for key in ["id", "cveId", "cve_id", "cve_ids", "cveCode"] {
         if let Some(v) = value["details"].get(key)
-            && let Some(caps) = re.captures(&flatten(v))
+            && let Some(caps) = CVE_IN_TEXT.captures(&flatten(v))
         {
             return format!("CVE-{}", caps.get(1).unwrap().as_str().to_uppercase());
         }
@@ -443,6 +478,10 @@ pub(crate) fn cve_id(document: &Document) -> String {
     String::new()
 }
 fn score(document: &Document) -> (i64, String, String, String) {
+    if is_news(&document_source(document)) {
+        // A shared sort key keeps unrated articles in their original newest-first order.
+        return (0, String::new(), "Unknown".into(), cve_id(document));
+    }
     let sev = severity(document);
     let value = db::bson_json(document);
     let details = value.get("details").cloned().unwrap_or(json!({}));
@@ -696,13 +735,14 @@ pub(crate) async fn query_rows(
     Ok((count, rows))
 }
 
-async fn filtered_rows(
+async fn filtered_rows<T>(
     state: &AppState,
     names: &[String],
     filter: Document,
     vendor_product_filter: Option<&Value>,
     stop_after: Option<usize>,
-) -> Result<Vec<(String, Document)>, mongodb::error::Error> {
+    mut map: impl FnMut(&str, Document) -> T,
+) -> Result<Vec<T>, mongodb::error::Error> {
     let mut rows = Vec::new();
     for name in names {
         let Some(collection) = canonical_name(state, name) else {
@@ -735,7 +775,7 @@ async fn filtered_rows(
                     document.insert("product", product);
                 }
             }
-            rows.push((name.clone(), document));
+            rows.push(map(name, document));
             if stop_after.is_some_and(|limit| rows.len() >= limit) {
                 return Ok(rows);
             }
@@ -744,13 +784,57 @@ async fn filtered_rows(
     Ok(rows)
 }
 
+pub(crate) async fn report_inputs(
+    state: &AppState,
+    filters: &Value,
+    limit: usize,
+) -> Result<Vec<Document>, Response> {
+    if !filters.is_object() {
+        return Err(view::error(
+            StatusCode::BAD_REQUEST,
+            "Report filters must be an object.",
+        ));
+    }
+    let input = FilterInput::Json(filters);
+    let inventory = optional_vendor_product_filter(input)
+        .map_err(|message| view::error(StatusCode::BAD_REQUEST, &message))?;
+    let query = filter(input).map_err(|message| view::error(StatusCode::BAD_REQUEST, &message))?;
+    filtered_rows(
+        state,
+        std::slice::from_ref(&state.cfg.vulnerabilities_collection),
+        query,
+        inventory.as_ref(),
+        Some(limit),
+        |_, mut document| doc! {"record_id": document.remove("_id").unwrap_or(Bson::Null)},
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "Unable to match filtered report records");
+        view::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to query the vulnerabilities database.",
+        )
+    })
+}
+
 pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
     if ctx.path == "/reviews" && ctx.method == Method::GET {
+        let sources: Vec<_> = source_options(state)
+            .await
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "label": source_categories::display_name(name),
+                    "category": source_categories::category(name),
+                })
+            })
+            .collect();
         return Some(render(
             state,
             ctx,
             "reviews/index.html",
-            json!({"sources":source_options(state).await}),
+            json!({"sources":sources}),
         ));
     }
     if let Some(name) = ctx.path.strip_prefix("/reviews/") {
@@ -764,6 +848,9 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 json!({"collection_name":canonical_name(state, name).unwrap_or_else(|| name.to_owned()),"initial_error":if exists {Value::Null}else{json!("News collection not found.")}}),
             ));
         }
+    }
+    if ctx.path == "/api/reviews/send-email" && ctx.method == Method::POST {
+        return Some(crate::newsletters::send_review_email(state, ctx).await);
     }
     if ctx.path == "/api/reviews" && ctx.method == Method::GET {
         let names = match views(state).await {
@@ -803,8 +890,10 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 ));
             }
         };
-        let page = filter_arg(ctx, "page").parse::<u64>().unwrap_or(1).max(1);
-        let size = filter_arg(ctx, "page_size")
+        let input = FilterInput::from(ctx);
+        let page = input.arg("page").parse::<u64>().unwrap_or(1).max(1);
+        let size = input
+            .arg("page_size")
             .parse::<u64>()
             .unwrap_or(25)
             .clamp(1, 100);
@@ -824,17 +913,24 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 None => Ok((0, Vec::new())),
             }
         } else {
-            filtered_rows(state, &names, filter, vendor_product_filter.as_ref(), None)
-                .await
-                .map(|rows| {
-                    (
-                        rows.len() as u64,
-                        rows.into_iter()
-                            .skip(offset as usize)
-                            .take(size as usize)
-                            .collect::<Vec<_>>(),
-                    )
-                })
+            filtered_rows(
+                state,
+                &names,
+                filter,
+                vendor_product_filter.as_ref(),
+                None,
+                |name, document| (name.to_owned(), document),
+            )
+            .await
+            .map(|rows| {
+                (
+                    rows.len() as u64,
+                    rows.into_iter()
+                        .skip(offset as usize)
+                        .take(size as usize)
+                        .collect::<Vec<_>>(),
+                )
+            })
         };
         let (total, rows) = match page_result {
             Ok(page) => page,
@@ -885,6 +981,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             filter,
             vendor_product_filter.as_ref(),
             Some(2001),
+            |name, document| (name.to_owned(), document),
         )
         .await
         {
@@ -916,7 +1013,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         let selected: Vec<Value> = rows
             .into_iter()
             .filter(|r| {
-                if matches!(r["source"].as_str(), Some("wiz" | "the_hacker_news")) {
+                if r["source"].as_str().is_some_and(is_news) {
                     return seen.insert(r["selection_id"].as_str().unwrap_or("").to_owned());
                 }
                 let id = r["cve_id"].as_str().unwrap_or("");
