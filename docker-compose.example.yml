@@ -8,6 +8,8 @@ services:
     env_file:
       - .env
     environment:
+      # The published Docker port connects to the container's network interface.
+      BIND_ADDRESS: "0.0.0.0"
       LOCAL_MONGO_URI: mongodb://host.docker.internal:27017/
       RUST_SCHEDULER_ENABLED: "${RUST_SCHEDULER_ENABLED:-false}"
     extra_hosts:
