@@ -120,6 +120,29 @@ class UpdateTests(unittest.TestCase):
         containerd["Config"]["Env"] = ["PORT=9100"]
         self.assertNotEqual(image_fingerprint(classic), image_fingerprint(containerd))
 
+    def test_prepare_validates_candidate_compose_through_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("NODE=primary\n" + "".join(
+                f"{component.upper()}_IMAGE={component}\n" for component in COMPONENTS
+            ))
+            compose_file = root / "compose.yml"
+            compose_file.write_bytes(b"services: {}\n")
+            candidate = b"services:\n  web: {}\n"
+            node = Node({"role": "primary", "project": tmp, "vip": "192.0.2.1"}, root)
+            normalized = b'{"services":{"web":{"ports":[],"networks":{}}}}'
+            with (
+                patch.object(node, "load_images", return_value=MANIFEST),
+                patch.object(node, "operations", return_value={"compose.yml": candidate, "edge.py": b""}),
+                patch.object(node, "render_edge", return_value={}),
+                patch.object(node, "targets", return_value={"compose.yml": compose_file}),
+                patch.object(node, "get_image", side_effect=lambda ref: "new-" + ref),
+                patch("node.command", return_value=normalized) as run,
+            ):
+                self.assertTrue(node.prepare(TAG)["web"])
+            self.assertEqual(run.call_args.args[6:8], ("-f", "-"))
+            self.assertEqual(run.call_args.kwargs["input"], candidate)
+
     def test_updates_mongo_secondaries_before_primary_and_web_standby_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             controller = RolloutFixture(Path(tmp))

@@ -127,9 +127,9 @@ class Node:
         require(count == 1, f"Ambiguous image in Compose environment: {name}")
         atomic(self.env_path, text.encode())
 
-    def compose(self, *args, timeout=125):
+    def compose(self, *args, timeout=125, input=None):
         return command("docker", "compose", "--project-directory", str(self.root),
-                       "--project-name", "citic-vulnews", *args, cwd=self.root, timeout=timeout)
+                       "--project-name", "citic-vulnews", *args, cwd=self.root, timeout=timeout, input=input)
 
     def mongo(self, action):
         script = (LIB / "mongo.js").read_text()
@@ -378,11 +378,10 @@ class Node:
         # The automatic Compose upgrade is limited to the web runtime. A new
         # topology, mount for shared data, or port needs a separate migration.
         if str(self.root / "compose.yml") in saved_files:
-            path = folder / "compose.candidate.yml"
-            atomic(path, operations["compose.yml"])
             old = self.compose("--profile", "web", "--profile", "crawler", "config", "--format", "json")
-            new = self.compose("-f", str(path), "--profile", "web", "--profile", "crawler",
-                               "config", "--format", "json")
+            # Docker Snap cannot see the updater's private staging directory.
+            new = self.compose("-f", "-", "--profile", "web", "--profile", "crawler",
+                               "config", "--format", "json", input=operations["compose.yml"])
             before, after = json.loads(old), json.loads(new)
             before_web, after_web = before["services"].pop("web"), after["services"].pop("web")
             require(before == after and before_web.get("ports") == after_web.get("ports")
