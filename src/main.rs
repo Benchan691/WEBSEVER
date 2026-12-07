@@ -160,6 +160,7 @@ fn page_context(ctx: &ReqCtx, state: &AppState, extras: Value) -> Value {
         "is_admin": ctx.is_admin(state), "is_top_admin": ctx.is_top_admin(state),
         "is_organization_admin": ctx.is_organization_admin(state),
         "config": {"ZIMBRA_ENABLED": true},
+        "app_name": if state.cfg.production_ha() { Some("CITIC_VULNEWS") } else { None },
         "request": request_context(ctx)
     });
     if let (Some(dst), Some(src)) = (base.as_object_mut(), extras.as_object()) {
@@ -356,6 +357,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let cfg = config::Config::load(&root)?;
+    let scheduler_enabled = env::var("RUST_SCHEDULER_ENABLED")
+        .ok()
+        .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if cfg.production_ha() && scheduler_enabled && !reports::durable_jobs_enabled() {
+        return Err(
+            "CITIC_VULNEWS requires durable report jobs before enabling its scheduler".into(),
+        );
+    }
     let https_redirect = https_redirect::HttpsRedirect::from_config(&cfg)?;
     let client = Client::with_uri_str(&cfg.mongo_uri).await?;
     let state = AppState {
@@ -370,10 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!(%error, "Unable to backfill Zimbra subscriptions");
     }
     reports::start_worker(state.clone());
-    if env::var("RUST_SCHEDULER_ENABLED")
-        .ok()
-        .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-    {
+    if scheduler_enabled {
         scheduler::start(state.clone());
     }
     let address = format!("0.0.0.0:{}", state.cfg.port);

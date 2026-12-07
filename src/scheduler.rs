@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::ops::AsyncFnMut;
 use tokio::time::{Duration, interval};
 
+pub(crate) mod lease;
+
 fn text(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -170,15 +172,17 @@ async fn scheduled_report(state: &AppState, sub: &Document) {
     let Some(next) = next_cron(profile, now) else {
         return;
     };
-    let claimed = db::collection(&state.web, "sub_account")
-        .update_one(
-            doc! {"_id":id,"report_profile.enabled":true,"report_profile.schedule_enabled":true,
-                "report_profile.next_run_at":scheduled.cloned()},
-            doc! {"$set":{"report_profile.next_run_at":next,"report_profile.last_run_at":bson::DateTime::now()}},
-        )
-        .await
-        .is_ok_and(|update| update.modified_count == 1);
-    if !claimed {
+    let due = doc! {"_id":id,"report_profile.enabled":true,"report_profile.schedule_enabled":true,
+    "report_profile.next_run_at":scheduled.cloned()};
+    let schedule =
+        doc! {"report_profile.next_run_at":next,"report_profile.last_run_at":bson::DateTime::now()};
+    let production_ha = state.cfg.production_ha();
+    if !production_ha
+        && !db::collection(&state.web, "sub_account")
+            .update_one(due.clone(), doc! {"$set": &schedule})
+            .await
+            .is_ok_and(|update| update.modified_count == 1)
+    {
         return;
     }
     let mode = profile["generation_mode"].as_str().unwrap_or("template");
@@ -196,7 +200,7 @@ async fn scheduled_report(state: &AppState, sub: &Document) {
         }
     };
     let count = matches.len();
-    if count == 0 {
+    if !production_ha && count == 0 {
         let _ = db::collection(&state.web, "sub_account")
             .update_one(
                 doc! {"_id":id},
@@ -221,6 +225,13 @@ async fn scheduled_report(state: &AppState, sub: &Document) {
             }
         })
         .collect();
+    if production_ha {
+        job.insert("scheduled_delivery_subscription", id);
+        if let Err(error) = reports::queue_scheduled_job(state, due, schedule, job, inputs).await {
+            tracing::error!(%error, subscription_id = %id, "Unable to queue scheduled report");
+        }
+        return;
+    }
     let job_id = match reports::create_job(state, job, inputs, "Scheduled report queued.").await {
         Ok(job_id) => job_id,
         Err(error) => {
@@ -309,6 +320,49 @@ where
     Ok(true)
 }
 
+async fn pending_report_deliveries(state: &AppState) {
+    let jobs = db::find_sorted(
+        &state.web,
+        "report_jobs",
+        doc! {
+            "status": "completed", "scheduled_delivery_subscription": {"$type": "objectId"},
+            "delivery_status": {"$exists": false},
+        },
+        doc! {"completed_at": 1, "_id": 1},
+        100,
+    )
+    .await;
+    let jobs = match jobs {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::error!(%error, "Unable to find scheduled report deliveries");
+            return;
+        }
+    };
+    for job in jobs {
+        let (Ok(id), Ok(subscription_id)) = (
+            job.get_object_id("_id"),
+            job.get_object_id("scheduled_delivery_subscription"),
+        ) else {
+            continue;
+        };
+        let sub = doc! {"_id": subscription_id};
+        send_completed_report(state, id, &sub).await;
+    }
+}
+
+async fn save_report_delivery(state: &AppState, id: ObjectId, status: &str, error: &str) {
+    if let Err(error) = db::collection(&state.web, "report_jobs")
+        .update_one(
+            doc! {"_id":id},
+            doc! {"$set":{"delivery_status":status,"delivery_error":error}},
+        )
+        .await
+    {
+        tracing::error!(%id, %error, "Unable to save report delivery status");
+    }
+}
+
 async fn send_completed_report(state: &AppState, id: ObjectId, sub: &Document) {
     let job = match db::find_one(&state.web, "report_jobs", doc! {"_id":id}).await {
         Ok(Some(job)) => job,
@@ -322,38 +376,63 @@ async fn send_completed_report(state: &AppState, id: ObjectId, sub: &Document) {
         return;
     };
     let _account_changes = auth::ACCOUNT_CHANGES.read().await;
-    match db::collection(&state.web, "sub_account")
+    let latest = match db::collection(&state.web, "sub_account")
         .find_one(doc! {"_id":subscription_id, "report_profile.enabled":true, "report_profile.schedule_enabled":true})
-        .projection(doc! {"_id":1})
         .await
     {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
+        Ok(Some(latest)) => latest,
+        Ok(None) => {
+            if state.cfg.production_ha() {
+                save_report_delivery(state, id, "skipped", "Report subscription is disabled or missing.").await;
+            }
+            return;
+        }
         Err(error) => {
             tracing::error!(%id, %error, "Unable to check subscription before scheduled report delivery");
             return;
         }
+    };
+    let production_ha = state.cfg.production_ha();
+    if production_ha && manager_paused(state, &latest).await {
+        save_report_delivery(
+            state,
+            id,
+            "skipped",
+            "Subscription manager paused delivery.",
+        )
+        .await;
+        return;
     }
     let result = deliver_completed_report(&state.templates, &job, |title, html| async move {
-        let value = db::bson_json(sub);
+        let value = db::bson_json(if production_ha { &latest } else { sub });
         let emails = recipients(&value);
         let copies = subscriptions::copy_recipients(&value)?;
-        mail::send(state, &emails, &copies, "individual", &title, &html).await
+        if !production_ha {
+            return mail::send(state, &emails, &copies, "individual", &title, &html).await;
+        }
+        for email in &emails {
+            lease::delivery(
+                state,
+                json!(["report", id.to_hex(), email]),
+                mail::send(
+                    state,
+                    std::slice::from_ref(email),
+                    &copies,
+                    "individual",
+                    &title,
+                    &html,
+                ),
+            )
+            .await?;
+        }
+        Ok(())
     })
     .await;
-    let (status, error) = match result {
+    match result {
         Ok(false) => return,
-        Ok(true) => ("sent", String::new()),
-        Err(error) => ("failed", error),
-    };
-    if let Err(error) = db::collection(&state.web, "report_jobs")
-        .update_one(
-            doc! {"_id":id},
-            doc! {"$set":{"delivery_status":status,"delivery_error":error}},
-        )
-        .await
-    {
-        tracing::error!(%id, %error, "Unable to save report delivery status");
+        Ok(true) => save_report_delivery(state, id, "sent", "").await,
+        Err(error) if lease::allowed() => save_report_delivery(state, id, "failed", &error).await,
+        Err(_) => {}
     }
 }
 fn newsletter_source_version(receipt: &Document) -> Option<bson::DateTime> {
@@ -582,7 +661,26 @@ async fn newsletters_tick(
                     return;
                 }
             }
-            if let Err(error) = send(state, email, &copies, &subject, &html).await {
+            let revision = match item.change {
+                NewsletterChange::New => None,
+                NewsletterChange::RevisedAt(date) => Some(date.timestamp_millis()),
+                NewsletterChange::RevisedWithoutDate => Some(item.observed_at.timestamp_millis()),
+            };
+            let delivery = json!([
+                "newsletter",
+                id.to_hex(),
+                source,
+                selection_id,
+                revision,
+                email
+            ]);
+            if let Err(error) = lease::delivery(
+                state,
+                delivery,
+                send(state, email, &copies, &subject, &html),
+            )
+            .await
+            {
                 newsletter_failure(state, id, &error).await;
                 return;
             }
@@ -612,6 +710,9 @@ async fn newsletters_tick(
 }
 async fn tick(state: &AppState) {
     heartbeat(state).await;
+    if state.cfg.production_ha() {
+        pending_report_deliveries(state).await;
+    }
     let subscriptions = db::find_many(&state.web, "sub_account", doc! {}, 5000)
         .await
         .unwrap_or_default();
@@ -637,11 +738,17 @@ async fn tick(state: &AppState) {
 }
 pub fn start(state: AppState) {
     tokio::spawn(async move {
+        let owner = ObjectId::new();
         let mut timer = interval(Duration::from_secs(30));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer.tick().await;
         loop {
             timer.tick().await;
-            tick(&state).await;
+            if state.cfg.production_ha() {
+                lease::run(&state, owner, tick(&state)).await;
+            } else {
+                tick(&state).await;
+            }
         }
     });
 }

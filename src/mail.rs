@@ -115,16 +115,24 @@ pub async fn send(
     }
     let (transport, from) = smtp_transport(state)?;
     for recipient in recipients {
-        transport
-            .send(message(
-                &from,
-                std::slice::from_ref(recipient),
-                copies,
-                subject,
-                html,
-            )?)
-            .await
-            .map_err(|e| e.to_string())?;
+        if !crate::scheduler::lease::allowed() {
+            return Err("Mail scheduler lease expired".into());
+        }
+        let email = message(
+            &from,
+            std::slice::from_ref(recipient),
+            copies,
+            subject,
+            html,
+        )?;
+        let send = transport.send(email);
+        match crate::scheduler::lease::smtp_timeout() {
+            Some(duration) => tokio::time::timeout(duration, send)
+                .await
+                .map_err(|_| "SMTP delivery timed out")?,
+            None => send.await,
+        }
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

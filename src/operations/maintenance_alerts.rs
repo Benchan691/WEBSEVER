@@ -28,7 +28,7 @@ struct Settings {
 }
 
 pub(super) fn enabled(state: &AppState) -> bool {
-    state.cfg.web_database == "web_zimbra_test"
+    (state.cfg.web_database == "web_zimbra_test" || state.cfg.production_ha())
         && matches!(
             state.cfg.value(
                 "PILOT_MAINTENANCE_ALERTS",

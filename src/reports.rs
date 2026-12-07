@@ -286,12 +286,11 @@ fn log_event(now: bson::DateTime, message: &str) -> Document {
     doc! {"timestamp":now,"message":message}
 }
 
-pub(crate) async fn create_job(
-    state: &AppState,
+fn prepare_job(
     mut job: Document,
     mut inputs: Vec<Document>,
     message: &str,
-) -> Result<ObjectId, mongodb::error::Error> {
+) -> (ObjectId, Document, Vec<Document>, bool) {
     let id = ObjectId::new();
     let now = bson::DateTime::now();
     let mode = db::string(&job, "generation_mode");
@@ -312,6 +311,54 @@ pub(crate) async fn create_job(
         input.insert("job_id", id);
         input.insert("position", position as i64);
     }
+    (id, job, inputs, durable)
+}
+
+pub(crate) async fn queue_scheduled_job(
+    state: &AppState,
+    claimed: Document,
+    mut schedule: Document,
+    job: Document,
+    inputs: Vec<Document>,
+) -> Result<(), mongodb::error::Error> {
+    let count = inputs.len() as i64;
+    schedule.insert("report_profile.last_match_count", count);
+    let queued = (count > 0).then(|| prepare_job(job, inputs, "Scheduled report queued."));
+    if let Some((id, ..)) = &queued {
+        schedule.insert("report_profile.last_job_id", id.to_hex());
+    }
+    let mut session = state.web.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(worker::write_concern())
+        .await?;
+    let claim = db::collection(&state.web, "sub_account")
+        .update_one(claimed, doc! {"$set": schedule})
+        .session(&mut session)
+        .await?;
+    if claim.modified_count == 0 {
+        return session.abort_transaction().await;
+    }
+    if let Some((_, job, inputs, _)) = queued {
+        db::collection(&state.web, "report_job_inputs")
+            .insert_many(inputs)
+            .session(&mut session)
+            .await?;
+        db::collection(&state.web, "report_jobs")
+            .insert_one(job)
+            .session(&mut session)
+            .await?;
+    }
+    session.commit_transaction().await
+}
+
+pub(crate) async fn create_job(
+    state: &AppState,
+    job: Document,
+    inputs: Vec<Document>,
+    message: &str,
+) -> Result<ObjectId, mongodb::error::Error> {
+    let (id, job, inputs, durable) = prepare_job(job, inputs, message);
     let records = db::collection(&state.web, "report_job_inputs");
     let jobs = db::collection(&state.web, "report_jobs");
     let result = async {
@@ -611,6 +658,10 @@ impl Pipeline<'_> {
             tracing::error!(id = %self.id, %error, %save_error, "Unable to mark report job failed");
         }
     }
+}
+
+pub(crate) fn durable_jobs_enabled() -> bool {
+    worker::enabled()
 }
 
 pub(crate) async fn run(state: AppState, id: ObjectId) -> bool {

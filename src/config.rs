@@ -138,4 +138,14 @@ impl Config {
             .or_else(|| self.file.pointer(pointer).cloned())
             .unwrap_or(default)
     }
+
+    pub fn production_ha(&self) -> bool {
+        self.web_database == "web"
+            && self.vulnerabilities_database == "vulnerabilities"
+            && self.value(
+                "CITIC_VULNEWS_HA",
+                "/deployment/production_ha",
+                Value::Bool(false),
+            ) == Value::Bool(true)
+    }
 }

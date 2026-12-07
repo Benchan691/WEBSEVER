@@ -307,13 +307,12 @@ async fn deliver(
         if renewed.matched_count == 0 {
             return Err("Monthly statistics delivery claim was lost.".into());
         }
-        mail::send(
+        let recipients = [email.to_owned()];
+        let subject = format!("Newsletter delivery statistics: {}", period.label);
+        crate::scheduler::lease::delivery(
             state,
-            &[email.to_owned()],
-            &copies,
-            "individual",
-            &format!("Newsletter delivery statistics: {}", period.label),
-            html,
+            json!(["monthly-statistics", &delivery_id]),
+            mail::send(state, &recipients, &copies, "individual", &subject, html),
         )
         .await?;
         db::collection(&state.web, DELIVERY_LOG).update_one(
