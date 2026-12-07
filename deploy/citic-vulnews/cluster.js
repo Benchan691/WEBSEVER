@@ -7,8 +7,8 @@ const quorum = {w: 'majority', j: true, wtimeout: 5000};
 const action = env.CITIC_MONGO_ACTION;
 if (!members.includes(`${env.MONGO_NODE}:${port}`)) throw Error('Incorrect MongoDB node');
 const uri = JSON.parse(fs.readFileSync('/run/citic-vulnews/mongo-tools.yml', 'utf8')).uri;
-const direct = action === 'init';
-const connection = new Mongo(direct ? uri.replaceAll(members.join(','), members[0]).replace(`replicaSet=${name}`, 'directConnection=true') : uri);
+const direct = ['init', 'rotate-certificate'].includes(action);
+const connection = new Mongo(direct ? uri.replaceAll(members.join(','), `${env.MONGO_NODE}:${port}`).replace(`replicaSet=${name}`, 'directConnection=true') : uri);
 const admin = connection.getDB('admin');
 
 function command(body) {
@@ -66,6 +66,26 @@ case 'status': {
     if (env.CITIC_REQUIRE_ALL === 'true' && status.members.filter(member => member.health === 1 && [1, 2].includes(member.state)).length !== 3) quit(1);
     break;
 }
+case 'rotate-certificate': {
+    const hello = command({hello: 1});
+    if (hello.setName !== name || hello.me !== `${env.MONGO_NODE}:${port}`) throw Error('Wrong MongoDB endpoint for rotation');
+    command({rotateCertificates: 1, message: 'CITIC_VULNEWS strict TLS certificate'});
+    break;
+}
+case 'work-progress': {
+    checkTopology();
+    const vulnerability = connection.getDB('vulnerabilities');
+    const web = connection.getDB('web');
+    const crawler = vulnerability.getCollection('__citic_crawler').findOne({_id: 'lease'});
+    const mail = web.ha_scheduler.findOne({_id: 'scheduled-mail'});
+    const providers = vulnerability.source_catalog.findOne({_id: 'active'})?.providers;
+    print(JSON.stringify({news: vulnerability.news.estimatedDocumentCount(),
+        catalogProviders: Array.isArray(providers) ? providers.length : null,
+        crawlerCheckpointBytes: crawler?.published?.size, crawlerRunningSlot: crawler?.runningSlot,
+        crawlerCompletedSlot: crawler?.completedSlot ?? null, schedulerLeaseExpires: mail?.expires ?? null,
+        lastSchedulerTick: web.scheduler_health.findOne({_id: 'email_scheduler'})?.last_tick_at ?? null}));
+    break;
+}
 case 'backup-boundary': {
     checkTopology();
     const status = command({replSetGetStatus: 1});
@@ -110,7 +130,7 @@ case 'alert-recipient': {
     const recipient = env.CITIC_ALERT_RECIPIENT;
     if (!/^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(recipient)) throw Error('Set a single maintenance To address');
     connection.getDB('web').maintenance_alert_settings.updateOne({_id: 'settings'},
-        {$set: {enabled: true, to: [recipient]}, $setOnInsert: {cc: [], bcc: []}, $inc: {revision: NumberLong(1)}},
+        {$set: {enabled: true, to: [recipient]}, $setOnInsert: {cc: [], bcc: []}, $inc: {revision: NumberLong('1')}},
         {upsert: true, writeConcern: quorum});
     break;
 }

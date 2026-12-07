@@ -22,8 +22,10 @@ class Result:
 
 
 def network_result(error, port):
-    if isinstance(error, ssl.SSLError):
+    if isinstance(error, ssl.SSLCertVerificationError):
         return Result(False, True, f"TLS verification failed on port {port}")
+    if isinstance(error, ssl.SSLError):
+        return Result(False, True, f"TLS connection failed on port {port}")
     if isinstance(error, TimeoutError):
         return Result(False, False, f"Connection timed out on port {port}")
     if isinstance(error, ConnectionRefusedError):

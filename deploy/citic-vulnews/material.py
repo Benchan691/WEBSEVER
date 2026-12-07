@@ -26,13 +26,14 @@ def ca(path, name):
     openssl("req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "1825",
             "-subj", f"/CN=CITIC_VULNEWS {name} CA", "-keyout", path / f"{name}.key",
             "-out", path / f"{name}.crt", "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
 
 
 def certificate(pki, directory, prefix, signer, dns, usages):
     options = pki / f"{dns}.ext"
     options.write_text(f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-                       f"extendedKeyUsage={usages}\nsubjectAltName=DNS:{dns}\n")
+                       f"extendedKeyUsage={usages}\nsubjectAltName=DNS:{dns}\n"
+                       "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n")
     key = directory / f"{prefix}.key"
     crt = directory / f"{prefix}.crt"
     csr = pki / f"{dns}.csr"
