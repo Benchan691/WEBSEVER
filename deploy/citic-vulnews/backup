@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$(realpath -- "$0")")"
+root="$PWD"
+export COMPOSE_ANSI=never COMPOSE_PROGRESS=plain
+store="$root/state/nightly"
+mkdir -p "$store"
+exec 9> "$store/.backup.lock"
+flock -n 9
+candidate="$(mktemp "$store/.candidate.XXXXXXXX")"
+trap 'rm -f -- "$candidate"' EXIT
+
+tools() { docker compose run --rm --no-deps --pull never -T "$@"; }
+boundary() {
+    tools --entrypoint mongosh -e CITIC_MONGO_ACTION=backup-boundary tools --norc --nodb --quiet --file /run/cluster.js </dev/null
+}
+
+before="$(boundary)"
+tools --entrypoint mongodump tools --config /run/citic-vulnews/mongo-tools.yml --archive --gzip --oplog </dev/null \
+    | age -R private/backup.recipient > "$candidate"
+after="$(boundary)"
+required="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["applied"])' "$after")"
+verified=0
+for _ in {1..12}; do
+    if python3 - "$before" "$after" "$required" <<'PY'
+import json
+import sys
+start, end = (json.loads(value) for value in sys.argv[1:3])
+raise SystemExit(not (start['leader'] == end['leader'] and int(end['committed']) >= int(sys.argv[3])))
+PY
+    then verified=1; break; fi
+    sleep 1
+    after="$(boundary)"
+done
+(( verified )) || { echo 'The dump boundary was not majority committed under the same primary' >&2; exit 1; }
+age -d -i private/backup.agekey "$candidate" | gzip -t
+file="nightly-$(date -u +%Y%m%dT%H%M%SZ).archive.gz.age"
+mv -- "$candidate" "$store/$file"
+read -r checksum _ < <(sha256sum -- "$store/$file")
+while IFS= read -r peer; do
+    if [[ ! "$peer" =~ ^citic-recovery@[0-9.]+$ ]]; then exit 64; fi
+    ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
+        -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$root/private/backup-known-hosts" \
+        -o IdentitiesOnly=yes -i private/backup-ssh "$peer" "$file $checksum" < "$store/$file"
+done < private/backup-peers
+find "$store" -maxdepth 1 -type f -name 'nightly-????????T??????Z.archive.gz.age' -printf '%f\n' | sort -r | tail -n +8 \
+    | while IFS= read -r old; do rm -- "$store/$old"; done
+printf 'Verified CITIC_VULNEWS backup %s %s\n' "$file" "$checksum"

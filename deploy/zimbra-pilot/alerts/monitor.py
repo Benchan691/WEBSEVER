@@ -26,13 +26,15 @@ def load(path):
 
 def validate(config):
     nodes = config["nodes"]
+    production = config.get("deployment") == "citic-vulnews"
+    suffix = "citic-vulnews.internal" if production else "testnews.test"
     if config["node"] not in {"primary", "standby"} or set(nodes) != {"primary", "standby", "third"}:
         raise ValueError("Configure the two Testnews web hosts and the third MongoDB member.")
     targets = [node["address"] for node in nodes.values()]
     aliases = [node["mongo_host"] for node in nodes.values()]
     if len(set(targets)) != 3 or len(set(aliases)) != 3 or any(
-            not re.fullmatch(r"[a-z0-9-]+\.testnews\.test", alias) for alias in aliases):
-        raise ValueError("Supply distinct private addresses and TLS aliases for Testnews MongoDB.")
+            not re.fullmatch(r"[a-z0-9-]+\." + re.escape(suffix), alias) for alias in aliases):
+        raise ValueError("Supply distinct private addresses and MongoDB TLS aliases.")
     for role in ("primary", "standby"):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", nodes[role]["backend_host"]):
             raise ValueError("Supply the TLS hostname of each Testnews web backend.")
@@ -102,7 +104,7 @@ def test_email(config, relay, mongo):
     incident = {
         "id": uuid4().hex,
         "since": time.time(),
-        "alert": alert(f"Delivery test from {role}", f"Testnews {role} monitor",
+        "alert": alert(f"Delivery test from {role}", f"{relay.app_name} {role} monitor",
                        "This message verifies the configured maintenance email route.",
                        "Test message. No outage was reported.",
                        "Confirm this message reached the intended recipients."),
@@ -127,7 +129,8 @@ def main():
     os.umask(0o077)
     config = validate(load(args.config))
     credentials = load(args.credentials)
-    mongo = MongoChecks(config["nodes"], config["mongo_ca"], credentials["mongo"])
+    mongo = MongoChecks(config["nodes"], config["mongo_ca"], credentials["mongo"],
+                       production=config.get("deployment") == "citic-vulnews")
     relay = Relay(**config["smtp"], **credentials.get("smtp", {})) if config.get("smtp") else None
     if args.send_test:
         return test_email(config, relay, mongo)

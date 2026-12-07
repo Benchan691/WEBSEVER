@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$(realpath -- "$0")")"
+root="$PWD"
+operator="${CITIC_LEGACY_OPERATOR:?Set the official portal service account}"
+legacy_web=webserver-rust-candidate
+legacy_newsletter=newsletter_https.service
+if [[ $(sed -n 's/^NODE=//p' .env) != primary ]]; then exit 64; fi
+
+case "${1-}" in
+pause)
+    test ! -e state/production-live
+    docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$legacy_web" > state/staging/legacy.restart
+    systemctl is-enabled "$legacy_newsletter" > state/staging/legacy.enable
+    python3 ./freeze.py pause "$operator" "$root/state/staging/legacy.cron"
+    docker update --restart no "$legacy_web" >/dev/null
+    docker stop --time 25 "$legacy_web" >/dev/null
+    systemctl stop "$legacy_newsletter"
+    for ((checks=0; checks<12; checks++)); do
+        if ! pgrep -u "$operator" -f '/(cyberclawer/.venv/bin/vuln-scrape|newsletter/(generate_news.py|send_email.py|report.py|cve/cveSender.py))([[:space:]]|$)' >/dev/null; then
+            date -u +'%FT%TZ' > state/write-freeze
+            printf 'The old portal, crawler, and confirmed newsletter writers are stopped.\n'
+            exit 0
+        fi
+        sleep 5
+    done
+    printf 'An existing official crawler or mail delivery is finishing. Keep the write freeze until it exits or restore the old services.\n' >&2
+    exit 1 ;;
+resume)
+    test ! -e state/production-live
+    systemctl disable --now citic-vulnews-legacy.socket >/dev/null 2>&1 || true
+    systemctl stop citic-vulnews-legacy.service >/dev/null 2>&1 || true
+    if [[ -f state/staging/legacy.cron ]]; then
+        python3 ./freeze.py restore "$operator" "$root/state/staging/legacy.cron"
+    fi
+    docker update --restart "$(cat state/staging/legacy.restart)" "$legacy_web" >/dev/null
+    docker start "$legacy_web" >/dev/null
+    if grep -qx enabled state/staging/legacy.enable; then systemctl enable --now "$legacy_newsletter"; else systemctl start "$legacy_newsletter"; fi
+    rm -f -- state/write-freeze ;;
+*) printf 'Use legacy pause or legacy resume before opening production writes.\n' >&2; exit 64 ;;
+esac

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the hourly CITIC_VULNEWS scrape slot every 30 seconds
+
+[Timer]
+OnCalendar=*-*-* *:*:00,30 Asia/Hong_Kong
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

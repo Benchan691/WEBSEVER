@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$(realpath -- "$0")")"
+root="$PWD"
+export COMPOSE_ANSI=never COMPOSE_PROGRESS=plain
+seed=0
+if [[ ${1-} == --seed ]]; then
+    [[ $# == 2 && -f "$2/checkpoint.json" && ! -f "$root/state/production-live" ]] || exit 64
+    seed=1
+    seed_root="$(realpath -e -- "$2")"
+else
+    [[ -f "$root/state/production-live" ]] || exit 0
+fi
+exec 9> "$root/state/crawler.lock"
+flock -n 9 || exit 0
+transfer="$(mktemp -d "$root/state/crawler-transfer.XXXXXXXX")"
+token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+leased=0
+runner=
+
+coordinate() {
+    local action="$1" limit="$2" task="citic-vulnews-crawler-db-$token-${1}-$RANDOM" result=0 status
+    if ! timeout --kill-after=3s 15 docker compose run -d --no-deps --pull never --name "$task" --entrypoint mongosh \
+        -v "$root/crawler-coordination.js:/run/crawler-coordination.js:ro" \
+        -v "$transfer:/run/pilot-checkpoint:rw" -e CITIC_CRAWLER_PROFILE=production -e "CITIC_CRAWLER_SEED=$seed" \
+        -e "PILOT_CRAWLER_TOKEN=$token" -e "PILOT_CRAWLER_ACTION=$action" \
+        tools --norc --nodb --quiet --file /run/crawler-coordination.js >/dev/null; then
+        timeout 5 docker rm -f "$task" >/dev/null 2>&1 || :
+        return 1
+    fi
+    status=$(timeout --kill-after=3s "$limit" docker wait "$task") || result=$?
+    timeout 5 docker logs --tail 10 "$task" >&2 || :
+    timeout 5 docker rm -f "$task" >/dev/null 2>&1 || :
+    if (( result )); then return "$result"; fi
+    [[ "$status" =~ ^[0-9]+$ ]] || return 1
+    return "$status"
+}
+
+permit() {
+    local started
+    started="$(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_BOOTTIME))')"
+    coordinate "$1" 12 || return $?
+    python3 - "$transfer" "$started" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+base = Path(sys.argv[1]); deadline = int(sys.argv[2]) + 75_000_000_000
+if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+    raise SystemExit(75)
+offsets = (line.split() for line in Path('/proc/self/timens_offsets').read_text().splitlines())
+offset = next(row[1:] for row in offsets if row[0] == 'boottime')
+temp = base / 'permit.new'
+temp.write_text(f'{offset[0]} {offset[1]} {deadline}\n')
+os.replace(temp, base / 'permit')
+PY
+}
+
+cleanup() {
+    local result=$? state
+    trap - EXIT
+    if [[ -n "$runner" ]]; then
+        if state=$(timeout 6 docker inspect --format '{{.State.Running}}' "$runner" 2>/dev/null); then
+            if [[ "$state" == true ]] && ! timeout 12 docker stop --time 8 "$runner" >/dev/null; then
+                leased=0
+                result=1
+            fi
+            timeout 6 docker rm "$runner" >/dev/null || leased=0
+        else
+            leased=0
+        fi
+    fi
+    if (( leased )); then coordinate release 10 || :; fi
+    rm -r -- "$transfer"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if permit acquire; then
+    leased=1
+else
+    result=$?
+    if (( result == 75 && seed == 0 )); then exit 0; fi
+    exit "$result"
+fi
+
+if (( seed )); then
+    coordinate cache-list 40
+    python3 ./checkpoint.py pack "$seed_root" "$transfer/crawler.tar.gz" --cache-list "$transfer/cache-list.txt"
+    coordinate renew 12
+    coordinate save 240
+    echo 'Published the official Cyberclawer checkpoint to the production replica.'
+    exit 0
+fi
+
+coordinate restore 60
+if [[ -f "$transfer/crawler.tar.gz" ]]; then
+    mkdir "$transfer/tree"
+    python3 ./checkpoint.py restore "$transfer/tree" "$transfer/crawler.tar.gz"
+    permit renew
+    mv -T -- "$root/state/crawler" "$transfer/previous"
+    if ! mv -T -- "$transfer/tree" "$root/state/crawler"; then
+        mv -T -- "$transfer/previous" "$root/state/crawler"
+        exit 1
+    fi
+    rm -- "$transfer/crawler.tar.gz"
+fi
+install -m 0600 ./crawler-watchdog.py "$transfer/watchdog.py"
+if (( $# == 0 )); then set -- catch-up --days 1; fi
+runner="citic-vulnews-crawler-$token"
+timeout --kill-after=3s 30 docker compose --profile crawler run -d --no-deps --pull never --name "$runner" \
+    --entrypoint python3 -v "$transfer:/run/citic-permit:ro" crawler /run/citic-permit/watchdog.py "$@" >/dev/null
+next=$((SECONDS+15))
+while :; do
+    read -r status result < <(timeout 8 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$runner")
+    case "$status" in
+        created|running|restarting)
+            if (( SECONDS >= next )); then permit renew; next=$((SECONDS+15)); fi
+            sleep 1 ;;
+        exited|dead) break ;;
+        *) exit 1 ;;
+    esac
+done
+timeout 10 docker logs --tail 40 "$runner" || :
+if (( result == 0 )); then
+    coordinate cache-list 40
+    coordinate renew 12
+    python3 ./checkpoint.py pack "$root/state/crawler" "$transfer/crawler.tar.gz" --cache-list "$transfer/cache-list.txt"
+    coordinate save 240
+fi
+exit "$result"

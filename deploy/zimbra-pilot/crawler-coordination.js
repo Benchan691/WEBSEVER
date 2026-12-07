@@ -5,13 +5,25 @@ const env = process.env;
 const token = env.PILOT_CRAWLER_TOKEN;
 const action = env.PILOT_CRAWLER_ACTION;
 const wc = {w: 'majority', j: true, wtimeout: 5000};
+const production = env.CITIC_CRAWLER_PROFILE === 'production';
 if (!/^[a-f0-9]{32}$/.test(token)) throw Error('Invalid task token');
-if (!env.PILOT_MONGO_APP_USERNAME || !env.PILOT_MONGO_APP_PASSWORD) throw Error('Missing crawler database credentials');
-const auth = `${encodeURIComponent(env.PILOT_MONGO_APP_USERNAME)}:${encodeURIComponent(env.PILOT_MONGO_APP_PASSWORD)}`;
-const conn = new Mongo(`mongodb://${auth}@${env.PILOT_MONGO_SEEDS}/?authSource=admin&replicaSet=testnews&tls=true&tlsCAFile=/run/pilot-mongo/ca.pem&w=majority&journal=true&wtimeoutMS=5000&serverSelectionTimeoutMS=4000&socketTimeoutMS=7000`);
-const db = conn.getDB('vulnerabilities_zimbra_test');
-const leases = db.getCollection('__testnews_crawler');
-const chunks = db.getCollection('__testnews_crawler_chunks');
+function connectionURI() {
+    if (production) {
+        const line = fs.readFileSync('/run/citic-vulnews/crawler-mongo.env', 'utf8').trim();
+        if (!line.startsWith('MONGO_URI=mongodb://citic_crawler:') || !line.includes('replicaSet=citic-vulnews&')) {
+            throw Error('Expected the dedicated production crawler identity');
+        }
+        return line.slice('MONGO_URI='.length) + '&socketTimeoutMS=7000';
+    }
+    if (!env.PILOT_MONGO_APP_USERNAME || !env.PILOT_MONGO_APP_PASSWORD) throw Error('Missing crawler database credentials');
+    const auth = `${encodeURIComponent(env.PILOT_MONGO_APP_USERNAME)}:${encodeURIComponent(env.PILOT_MONGO_APP_PASSWORD)}`;
+    return `mongodb://${auth}@${env.PILOT_MONGO_SEEDS}/?authSource=admin&replicaSet=testnews&tls=true&tlsCAFile=/run/pilot-mongo/ca.pem&w=majority&journal=true&wtimeoutMS=5000&serverSelectionTimeoutMS=4000&socketTimeoutMS=7000`;
+}
+const conn = new Mongo(connectionURI());
+const db = conn.getDB(production ? 'vulnerabilities' : 'vulnerabilities_zimbra_test');
+const prefix = production ? '__citic_crawler' : '__testnews_crawler';
+const leases = db.getCollection(prefix);
+const chunks = db.getCollection(`${prefix}_chunks`);
 const maxSize = 536870912;
 const chunkSize = 1048576;
 const file = '/run/pilot-checkpoint/crawler.tar.gz';
@@ -19,9 +31,10 @@ const file = '/run/pilot-checkpoint/crawler.tar.gz';
 const initial = { _id: 'lease' };
 const active = { ...initial, owner: token, $expr: { $gt: ['$expires', '$$NOW'] } };
 const renewal = [{ $set: { owner: token, expires: { $add: ['$$NOW', 90000] } } }];
+const slot = {$dateTrunc: {date: '$$NOW', unit: 'hour', timezone: 'Asia/Hong_Kong'}};
 
 function hasLease() {
-    const result = db.runCommand({find: '__testnews_crawler', filter: active, limit: 1,
+    const result = db.runCommand({find: prefix, filter: active, limit: 1,
         singleBatch: true, readConcern: {level: 'linearizable'}, maxTimeMS: 4000});
     if (result.ok !== 1 || result.cursor.firstBatch.length !== 1) quit(75);
     return result.cursor.firstBatch[0];
@@ -34,7 +47,10 @@ case 'acquire': {
     } catch (error) {
         if (error.code !== 11000) throw error;
     }
-    const result = leases.updateOne({ ...initial, $expr: { $lte: ['$expires', '$$NOW'] } }, renewal, { writeConcern: wc });
+    const expired = { $lte: ['$expires', '$$NOW'] };
+    const eligible = production ? {$and: [expired, {$ne: [{$ifNull: ['$completedSlot', new Date(0)]}, slot]}]} : expired;
+    const acquire = production ? [{ $set: { ...renewal[0].$set, runningSlot: slot } }] : renewal;
+    const result = leases.updateOne({ ...initial, $expr: eligible }, acquire, { writeConcern: wc });
     if (result.matchedCount !== 1) quit(75);
     break;
 }
@@ -44,6 +60,21 @@ case 'renew':
 case 'release':
     leases.updateOne({ ...initial, owner: token }, { $set: { expires: new Date(0) } }, { writeConcern: wc });
     break;
+case 'cache-list': {
+    if (!production) throw Error('The cache list is for the production crawler');
+    const references = new Set();
+    for (const row of db.news_sync_state.find({$or: [{'tasks.cache': {$type: 'string'}},
+        {'tasks.child_cache': {$type: 'string'}}, {cache: {$type: 'string'}}]}, {provider: 1, tasks: 1, cache: 1})) {
+        if (!/^[a-zA-Z0-9_-]+$/.test(row.provider)) continue;
+        for (const item of [row, ...(row.tasks ?? [])]) {
+            for (const checksum of [item.cache, item.child_cache]) {
+                if (/^[a-f0-9]{64}$/.test(checksum)) references.add(`sync-cache/${row.provider}/${checksum}.json`);
+            }
+        }
+    }
+    fs.writeFileSync('/run/pilot-checkpoint/cache-list.txt', `${[...references].sort().join('\n')}\n`);
+    break;
+}
 case 'restore': {
     const checkpoint = hasLease().published;
     if (!checkpoint) break;
@@ -71,7 +102,8 @@ case 'restore': {
     break;
 }
 case 'save': {
-    const previous = hasLease().published;
+    const lease = hasLease();
+    const previous = lease.published;
     const size = fs.statSync(file).size;
     if (size < 1 || size > maxSize) throw Error('Crawler checkpoint exceeds the supported size');
     const hash = crypto.createHash('sha256');
@@ -89,7 +121,9 @@ case 'save': {
             count += len;
         }
     } finally { fs.closeSync(fd); }
-    const result = leases.updateOne(active, { $set: { published: {id: token, size, sha256: hash.digest('hex')} } }, { writeConcern: wc });
+    const fields = { published: {id: token, size, sha256: hash.digest('hex')} };
+    if (production && env.CITIC_CRAWLER_SEED !== '1') fields.completedSlot = lease.runningSlot;
+    const result = leases.updateOne(active, { $set: fields }, { writeConcern: wc });
     if (result.matchedCount !== 1) quit(75);
     // Remove only the snapshot this writer replaced, never a newer writer's data.
     if (previous && previous.id !== token) chunks.deleteMany({ checkpoint: previous.id }, { writeConcern: wc });

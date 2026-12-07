@@ -53,7 +53,7 @@ def https(host, port, context):
         connection.close()
 
 
-def peer_status(host, key, known_hosts):
+def peer_status(host, key, known_hosts, account="testnews-watch"):
     ssh = tcp(host, 22)
     if not ssh.ok:
         return ssh, None
@@ -62,7 +62,7 @@ def peer_status(host, key, known_hosts):
             "ssh", "-T", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
-            "-i", key, "-l", "testnews-watch", host, "status",
+            "-i", key, "-l", account, host, "status",
         ], timeout=4, stderr=subprocess.DEVNULL)
         status = json.loads(output) if len(output) < 8192 else None
         if not isinstance(status, dict) or not status or any(not isinstance(data, dict) for data in status.values()):
@@ -89,16 +89,19 @@ def mongo_error(error):
 
 
 class MongoChecks:
-    def __init__(self, nodes, ca_file, credentials):
+    def __init__(self, nodes, ca_file, credentials, production=False):
+        self.name = "citic-vulnews" if production else "testnews"
+        self.web = "web" if production else "web_zimbra_test"
+        port = 27217 if production else 27117
         options = dict(tls=True, tlsCAFile=ca_file, serverSelectionTimeoutMS=2500,
-                       connectTimeoutMS=2000, timeoutMS=4000, appname="testnews-maintenance-alerts")
-        endpoints = {role: f"{node['mongo_host']}:27117" for role, node in nodes.items()}
+                       connectTimeoutMS=2000, timeoutMS=4000, appname=f"{self.name}-maintenance-alerts")
+        endpoints = {role: f"{node['mongo_host']}:{port}" for role, node in nodes.items()}
         self.members = {
             role: MongoClient(endpoint, directConnection=True, **options)
             for role, endpoint in endpoints.items()
         }
         self.cluster = MongoClient(
-            list(endpoints.values()), replicaSet="testnews", authSource="admin",
+            list(endpoints.values()), replicaSet=self.name, authSource="admin",
             username=credentials["username"], password=credentials["password"], **options,
         )
 
@@ -107,21 +110,21 @@ class MongoChecks:
             hello = self.members[role].admin.command("hello", read_preference=ReadPreference.NEAREST)
         except PyMongoError as error:
             return mongo_error(error)
-        if hello.get("setName") != "testnews":
-            return Result(False, True, "MongoDB is not in the Testnews replica set")
+        if hello.get("setName") != self.name:
+            return Result(False, True, "MongoDB is in an unexpected replica set")
         if hello.get("isWritablePrimary") or hello.get("secondary"):
             return Result(True, True)
         return Result(False, True, "MongoDB is neither PRIMARY nor SECONDARY")
 
     def policy(self):
-        collection = self.cluster.web_zimbra_test.get_collection(
+        collection = self.cluster[self.web].get_collection(
             "maintenance_alert_settings", read_concern=ReadConcern("majority"),
         )
         return validate_settings(collection.find_one({"_id": "settings"}, max_time_ms=2000))
 
     def majority(self):
         try:
-            result = self.cluster.web_zimbra_test.command({
+            result = self.cluster[self.web].command({
                 "find": "__pilot_ha", "filter": {"_id": "quorum"}, "hint": "_id_", "limit": 1,
                 "singleBatch": True, "readConcern": {"level": "linearizable"}, "maxTimeMS": 2000,
             })
@@ -130,20 +133,20 @@ class MongoChecks:
             return Result(False, failure.contact, f"Write quorum check failed. {failure.error}")
         if any(item.get("enabled") is True for item in result["cursor"]["firstBatch"]):
             return Result(True, True)
-        return Result(False, True, "The Testnews write quorum probe is missing")
+        return Result(False, True, "The write quorum probe is missing")
 
 
 def alert(title, target, error, impact, action):
     return dict(title=title, target=target, error=error, impact=impact, action=action)
 
 
-def crawler(status):
-    timer = status.get("zimbra-pilot-crawler.timer", {})
-    service = status.get("zimbra-pilot-crawler.service", {})
+def crawler(status, project="zimbra-pilot"):
+    timer = status.get(f"{project}-crawler.timer", {})
+    service = status.get(f"{project}-crawler.service", {})
     if timer.get("ActiveState") != "active":
-        return Result(False, True, "zimbra-pilot-crawler.timer is inactive or missing")
+        return Result(False, True, f"{project}-crawler.timer is inactive or missing")
     if service.get("LoadState") != "loaded":
-        return Result(False, True, "zimbra-pilot-crawler.service is missing")
+        return Result(False, True, f"{project}-crawler.service is missing")
     result = service.get("Result")
     if result == "success" and service.get("ActiveState") != "failed":
         return Result(True, True)
@@ -171,14 +174,21 @@ class Checks:
 
     def run(self):
         config = self.config
+        production = config.get("deployment") == "citic-vulnews"
+        project = "citic-vulnews" if production else "zimbra-pilot"
+        name = "CITIC_VULNEWS" if production else "Testnews"
+        edge = "citic-vulnews" if production else "testnews"
+        web_port = 19203 if production else 19103
+        mongo_port = 27217 if production else 27117
+        status_user = "citic-watch" if production else "testnews-watch"
         nodes = config["nodes"]
         peer = "primary" if config["node"] == "standby" else "standby"
         peer_address = nodes[peer]["address"]
-        web = self.pool.submit(https, nodes[peer]["backend_host"], 19103, self.backend_tls)
+        web = self.pool.submit(https, nodes[peer]["backend_host"], web_port, self.backend_tls)
         entry = self.pool.submit(https, config["vip"], 443, self.entry_tls)
         members = {role: self.pool.submit(self.mongo.member, role) for role in nodes}
         majority = self.pool.submit(self.mongo.majority)
-        snapshot = self.pool.submit(peer_status, peer_address, self.ssh_identity, config["ssh_known_hosts"])
+        snapshot = self.pool.submit(peer_status, peer_address, self.ssh_identity, config["ssh_known_hosts"], status_user)
         third_host = self.pool.submit(tcp, nodes["third"]["address"], 22) if peer == "primary" else None
         web, entry, majority = web.result(), entry.result(), majority.result()
         members = {role: probe.result() for role, probe in members.items()}
@@ -200,14 +210,14 @@ class Checks:
             label = role.capitalize()
             add(f"{role}:host", Result(alive, alive, f"Host did not answer {transport} checks"),
                 f"{label} host unreachable", nodes[role]["address"], f"Check power and network access for the {role} host.")
-            add(f"{role}:mongo", members[role], f"{label} MongoDB unavailable", f"{nodes[role]['address']}:27117",
-                f"Check the zimbra-pilot-mongo-1 container on the {role} host.", suppressed=not alive)
+            add(f"{role}:mongo", members[role], f"{label} MongoDB unavailable", f"{nodes[role]['address']}:{mongo_port}",
+                f"Check the {project}-mongo-1 container on the {role} host.", suppressed=not alive)
             return alive
 
         alive = host(peer, [ssh, web, members[peer]], "SSH, web, or MongoDB")
         label = peer.capitalize()
-        add(f"{peer}:web", web, f"{label} webserver unavailable", f"{peer_address}:19103",
-            f"Check the zimbra-pilot-web-1 container and Testnews LAN ingress on the {peer} host.",
+        add(f"{peer}:web", web, f"{label} webserver unavailable", f"{peer_address}:{web_port}",
+            f"Check the {project}-web-1 container and {name} LAN ingress on the {peer} host.",
             suppressed=not alive or (web.status == 503 and not majority.ok))
         if units is None:
             add(f"{peer}:status", ssh, f"{label} service status unavailable", peer_address,
@@ -216,19 +226,19 @@ class Checks:
                 observed[f"{peer}:{suffix}"] = (None, {})
         else:
             observed[f"{peer}:status"] = (True, {})
-            add(f"{peer}:crawler", crawler(units), f"{label} Cyberclawer unavailable", peer_address,
-                f"Check zimbra-pilot-crawler.timer and the crawler service journal on the {peer} host.")
+            add(f"{peer}:crawler", crawler(units, project), f"{label} Cyberclawer unavailable", peer_address,
+                f"Check {project}-crawler.timer and the crawler service journal on the {peer} host.")
             for suffix, name, title in (
-                ("edge", "testnews-edge.service", "HTTPS gateway"),
-                ("vip-agent", "testnews-edge-keepalived.service", "floating IP service"),
-                ("monitor", "testnews-maintenance-alerts.service", "maintenance monitor"),
+                ("edge", f"{edge}-edge.service", "HTTPS gateway"),
+                ("vip-agent", f"{edge}-vip-agent.service" if production else "testnews-edge-keepalived.service", "floating IP service"),
+                ("monitor", f"{edge}-maintenance-alerts.service", "maintenance monitor"),
             ):
                 add(f"{peer}:{suffix}", unit(units, name), f"{label} {title} unavailable", peer_address,
                     f"Check {name} on the {peer} host.")
         if third_host is not None:
             host("third", [third_host.result(), members["third"]], "SSH or MongoDB over Tailscale")
-            add("cluster:https", entry, "Shared Testnews HTTPS unavailable", f"{config['vip']}:443",
-                "Check the floating IP and both Testnews web backends.", suppressed=entry.status == 503 and not majority.ok)
-            add("cluster:quorum", majority, "MongoDB write quorum unavailable", "Testnews replica set",
-                "Check the three Testnews MongoDB members and verify the elected primary.")
+            add("cluster:https", entry, f"Shared {name} HTTPS unavailable", f"{config['vip']}:443",
+                f"Check the floating IP and both {name} web backends.", suppressed=entry.status == 503 and not majority.ok)
+            add("cluster:quorum", majority, "MongoDB write quorum unavailable", f"{name} replica set",
+                f"Check the three {name} MongoDB members and verify the elected primary.")
         return observed

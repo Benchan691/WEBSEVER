@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$(realpath -- "$0")")"
+root="$PWD"
+export COMPOSE_PROGRESS=plain COMPOSE_ANSI=never
+archives=(web vulnerabilities)
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+tools() { docker compose run --rm --pull never --no-deps -T "$@"; }
+replica() {
+    tools --entrypoint mongosh -e CITIC_MONGO_ACTION=status -e CITIC_REQUIRE_ALL=true \
+        tools --norc --nodb --quiet --file /run/cluster.js </dev/null
+}
+destination_manifest() {
+    tools --entrypoint mongosh tools --norc --nodb --quiet --file /run/manifest.js </dev/null
+}
+source_manifest() {
+    CITIC_MANIFEST_SOURCE=standalone mongosh --norc --nodb --quiet --file "$root/manifest.js"
+}
+archive_checksum() { ( cd "$1"; sha256sum -c SHA256SUMS ); }
+
+snapshot() {
+    local mode="$1" copy start finish db source_root frozen=0
+    test "$(sed -n 's/^NODE=//p' .env)" = primary || fail 'Take the snapshot on the official legacy host.'
+    if [[ "$mode" == final ]]; then
+        test -f "$root/state/write-freeze" || fail 'Production writers must be frozen by the maintenance operator.'
+        test "$(docker inspect --format '{{.State.Running}}' webserver-rust-candidate)" = false || fail 'The old web writer is still running.'
+        if systemctl is-active --quiet newsletter_https.service; then fail 'The legacy newsletter service is still running.'; fi
+        frozen=1
+    fi
+    copy="$(mktemp -d "$root/state/backups/$mode-$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")"
+    start=$SECONDS
+    printf 'Snapshot directory %s\n' "$copy" >&2
+    source_manifest > "$copy/before.json"
+    for db in "${archives[@]}"; do
+        mongodump --uri='mongodb://127.0.0.1:27017/?directConnection=true' --db "$db" --gzip --archive \
+            2> "$copy/$db.dump.log" | age -R "$root/private/backup.recipient" > "$copy/$db.archive.gz.age"
+        age -d -i "$root/private/backup.agekey" "$copy/$db.archive.gz.age" > /dev/null
+    done
+    source_manifest > "$copy/after.json"
+    cmp -s "$copy/before.json" "$copy/after.json" || fail 'The official collections changed during capture. Retry the snapshot.'
+    age -R "$root/private/backup.recipient" "$copy/after.json" > "$copy/manifest.json.age"
+    rm -- "$copy/before.json" "$copy/after.json"
+    if (( frozen )); then
+        source_root="${CITIC_LEGACY_CRAWLER_ROOT:?Set the verified Cyberclawer checkout}"
+        test -r "$source_root/data/checkpoint.json" && test -d "$source_root/data/sync-cache" \
+            || fail 'The official crawler checkpoint and cache are required.'
+        tar -C "$source_root" --exclude='*.log' --exclude='*.lock' -cf - scrapers.toml data \
+            | gzip -1 | age -R "$root/private/backup.recipient" > "$copy/crawler.tar.gz.age"
+        age -d -i "$root/private/backup.agekey" "$copy/crawler.tar.gz.age" | tar -tzf - > /dev/null
+        tar -czf - -C "$root/private" web-live.env -C "$root/state/staging" legacy.cron \
+            | age -R "$root/private/backup.recipient" > "$copy/portal-config.tar.gz.age"
+        age -d -i "$root/private/backup.agekey" "$copy/portal-config.tar.gz.age" | tar -tzf - > /dev/null
+    fi
+    (cd "$copy"; sha256sum -- ./*.age > SHA256SUMS)
+    archive_checksum "$copy" >&2
+    finish=$((SECONDS-start))
+    printf 'Encrypted capture and verification took %ss\n' "$finish" >&2
+    printf '%s\n' "$copy"
+}
+
+restore() {
+    local copy start db expected actual
+    copy="$(realpath -e -- "$1")"
+    [[ "$copy" == "$root/state/backups/"* ]] || fail 'Use a locally verified migration archive.'
+    test -z "$(docker compose ps --status running -q web)" || fail 'Stop the staging web service before restoring.'
+    test -z "$(docker compose ps --status running -q crawler)" || fail 'Stop the staging crawler before restoring.'
+    test ! -f "$root/state/production-live" || fail 'A live replica requires the reconciliation and rollback procedure.'
+    archive_checksum "$copy"
+    replica
+    start=$SECONDS
+    for db in "${archives[@]}"; do
+        age -d -i "$root/private/backup.agekey" "$copy/$db.archive.gz.age" \
+            | tools --entrypoint mongorestore tools --config /run/citic-vulnews/mongo-tools.yml \
+                --archive --gzip --nsInclude="$db.*" --stopOnError --drop > "$copy/$db.restore.log" 2>&1 \
+            || fail "Restore failed for $db. Inspect its protected log."
+    done
+    printf 'MongoDB restore and index build took %ss\n' "$((SECONDS-start))"
+    expected="$(age -d -i "$root/private/backup.agekey" "$copy/manifest.json.age")"
+    actual="$(destination_manifest)"
+    if [[ "$expected" != "$actual" ]]; then
+        printf '%s\n' "$actual" | age -R "$root/private/backup.recipient" > "$copy/restore-manifest.json.age"
+        fail 'Collection counts, checksums, indexes or views differ. Inspect the protected manifests.'
+    fi
+    printf 'Manifest matches. Restore and data verification took %ss\n' "$((SECONDS-start))"
+}
+
+case "${1-}" in
+snapshot) [[ $# == 2 && "$2" =~ ^(rehearsal|final)$ ]] || fail 'Use migrate snapshot rehearsal|final.'; snapshot "$2" ;;
+restore) [[ $# == 2 ]] || fail 'Use migrate restore ARCHIVE-DIRECTORY.'; restore "$2" ;;
+*) fail 'Use migrate snapshot or migrate restore.' ;;
+esac

@@ -17,6 +17,7 @@ class Relay:
     ca_file: str | None = None
     username: str = ""
     password: str = ""
+    app_name: str = "Testnews"
 
     def __post_init__(self):
         if self.mode not in {"starttls", "implicit_tls"}:
@@ -25,6 +26,8 @@ class Relay:
             raise ValueError("Supply both SMTP credentials or use the relay's source allowlist.")
         if not self.host or not 1 <= self.port <= 65535:
             raise ValueError("Supply a valid SMTP relay host and port.")
+        if self.app_name not in {"Testnews", "CITIC_VULNEWS"}:
+            raise ValueError("Unexpected maintenance email branding.")
         Address(addr_spec=self.sender)
 
 
@@ -51,7 +54,7 @@ def make_message(relay, settings, incident, test=False):
     if not test:
         rows.insert(2, ("First failed check", detected))
     plain = "\n".join([
-        "TESTNEWS OPERATIONS", label, alert["title"], "",
+        f"{relay.app_name.upper()} OPERATIONS", label, alert["title"], "",
         *(f"{name}: {value}" for name, value in rows),
     ])
     html_rows = "".join(
@@ -64,15 +67,15 @@ def make_message(relay, settings, incident, test=False):
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef2f7;">
 <tr><td align="center" style="padding:22px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:540px;background:#ffffff;border:1px solid #dce3ed;border-radius:12px;">
-<tr><td style="padding:15px 24px;background:#172554;color:#ffffff;border-radius:11px 11px 0 0;font-size:14px;font-weight:bold;">Testnews Operations</td></tr>
+<tr><td style="padding:15px 24px;background:#172554;color:#ffffff;border-radius:11px 11px 0 0;font-size:14px;font-weight:bold;">{escape(relay.app_name)} Operations</td></tr>
 <tr><td style="padding:20px 24px 15px;">
 <span style="display:inline-block;padding:5px 9px;border-radius:4px;background:{tint};color:{color};font-size:11px;font-weight:bold;letter-spacing:.08em;">{label}</span>
 <h1 style="margin:10px 0 13px;color:#0f172a;font-size:22px;line-height:1.25;">{escape(alert['title'])}</h1>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0">{html_rows}</table>
 </td></tr></table></td></tr></table></body></html>"""
     message = EmailMessage()
-    message["Subject"] = f"[Testnews] {alert['title']}"
-    message["From"] = Address(display_name="Testnews Operations", addr_spec=relay.sender)
+    message["Subject"] = f"[{relay.app_name}] {alert['title']}"
+    message["From"] = Address(display_name=f"{relay.app_name} Operations", addr_spec=relay.sender)
     message["To"] = ", ".join(settings["to"])
     if settings["cc"]:
         message["Cc"] = ", ".join(settings["cc"])

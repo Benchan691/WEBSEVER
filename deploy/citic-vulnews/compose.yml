@@ -1,0 +1,112 @@
+name: citic-vulnews
+
+x-mongo-hosts: &mongo-hosts
+  - "${MONGO_PEER_NAME:?Set the other MongoDB hostname}:${MONGO_PEER_IP:?Set the other MongoDB address}"
+  - "${MONGO_OTHER_NAME:?Set the third MongoDB hostname}:${MONGO_OTHER_IP:?Set the third MongoDB address}"
+
+services:
+  mongo:
+    image: ${MONGO_IMAGE:?Set the pinned MongoDB 7 image}
+    restart: unless-stopped
+    env_file: private/mongo-admin.env
+    command:
+      - mongod
+      - --bind_ip_all
+      - --port
+      - "27217"
+      - --replSet
+      - citic-vulnews
+      - --keyFile
+      - /run/citic-vulnews/keyfile
+      - --tlsMode
+      - requireTLS
+      - --tlsCAFile
+      - /run/citic-vulnews/mongo-ca.pem
+      - --tlsCertificateKeyFile
+      - /run/citic-vulnews/server.pem
+      - --tlsAllowConnectionsWithoutCertificates
+      - --wiredTigerCacheSizeGB
+      - "1"
+    ports:
+      - "${MONGO_BIND_IP:?Set the dedicated private MongoDB binding}:27217:27217"
+    extra_hosts: *mongo-hosts
+    networks:
+      default:
+        aliases: ["mongo-${NODE:?Set the node role}.citic-vulnews.internal"]
+    volumes:
+      - data:/data/db
+      - config:/data/configdb
+      - ./private/mongo-keyfile:/run/citic-vulnews/keyfile:ro
+      - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
+      - ./private/mongo-server.pem:/run/citic-vulnews/server.pem:ro
+
+  tools:
+    profiles: [tools]
+    image: ${MONGO_IMAGE:?Set the pinned MongoDB 7 image}
+    env_file: private/mongo-admin.env
+    environment:
+      MONGO_NODE: mongo-${NODE:?Set the node role}.citic-vulnews.internal
+    extra_hosts: *mongo-hosts
+    volumes:
+      - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
+      - ./private/mongo-tools.yml:/run/citic-vulnews/mongo-tools.yml:ro
+      - ./private/web-mongo.env:/run/citic-vulnews/web-mongo.env:ro
+      - ./private/crawler-mongo.env:/run/citic-vulnews/crawler-mongo.env:ro
+      - ./cluster.js:/run/cluster.js:ro
+      - ./manifest.js:/run/manifest.js:ro
+
+  web:
+    profiles: [web]
+    image: ${WEB_IMAGE:?Set the production web image}
+    restart: unless-stopped
+    env_file:
+      - private/web.env
+      - private/web-mongo.env
+      - private/runtime.env
+    environment:
+      APP_CONFIG: /app/config/config.json
+      WEBSERVER_ROOT: /app
+      CITIC_VULNEWS_HA: "true"
+      PORT: "9100"
+      WEB_DATABASE: web
+      VULNERABILITIES_DATABASE: vulnerabilities
+      VULNERABILITIES_COLLECTION: news
+      PILOT_REPLICA_READINESS: "1"
+      RUST_DURABLE_REPORT_JOBS: "1"
+      PILOT_MAINTENANCE_ALERTS: "true"
+    extra_hosts: *mongo-hosts
+    volumes:
+      - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
+      - ./private/operations:/run/pilot/operations:ro
+    ports:
+      - "127.0.0.1:29100:9100"
+
+  ingress:
+    profiles: [web]
+    image: ${INGRESS_IMAGE:?Set the pinned ingress image}
+    hostname: citic-vulnews-${NODE:?Set the node role}
+    restart: unless-stopped
+    ports:
+      - "${LAN_IP:?Set this web node's LAN address}:19203:8443"
+    volumes:
+      - ./ingress.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./private/backend.crt:/run/citic-vulnews/backend.crt:ro
+      - ./private/backend.key:/run/citic-vulnews/backend.key:ro
+
+  crawler:
+    profiles: [crawler]
+    image: ${CRAWLER_IMAGE:?Set the production Cyberclawer image}
+    env_file: private/crawler-mongo.env
+    environment:
+      MONGO_DB: vulnerabilities
+      MONGO_COLLECTION: news
+      TZ: Asia/Hong_Kong
+    extra_hosts: *mongo-hosts
+    volumes:
+      - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
+      - ./state/crawler:/app/data
+      - ./private/scrapers.toml:/app/scrapers.toml:ro
+
+volumes:
+  data:
+  config:
