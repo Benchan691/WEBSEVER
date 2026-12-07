@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly fallback when the CITIC_VULNEWS primary archive has not arrived
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 Asia/Hong_Kong
+Persistent=true
+
+[Install]
+WantedBy=timers.target

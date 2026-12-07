@@ -8,6 +8,16 @@ store="$root/state/nightly"
 mkdir -p "$store"
 exec 9> "$store/.backup.lock"
 flock -n 9
+if [[ ${1-} == --fallback ]]; then
+    inbox=/opt/citic-vulnews-recovery/archives
+    if [[ -d "$inbox" ]] && find "$inbox" -maxdepth 1 -type f -name 'nightly-????????T??????Z.archive.gz.age' \
+        -mmin -90 -print -quit | grep -q .; then
+        printf 'A recent verified archive arrived from the primary.\n'
+        exit 0
+    fi
+elif (( $# > 0 )); then
+    exit 64
+fi
 candidate="$(mktemp "$store/.candidate.XXXXXXXX")"
 trap 'rm -f -- "$candidate"' EXIT
 
@@ -38,12 +48,17 @@ age -d -i private/backup.agekey "$candidate" | gzip -t
 file="nightly-$(date -u +%Y%m%dT%H%M%SZ).archive.gz.age"
 mv -- "$candidate" "$store/$file"
 read -r checksum _ < <(sha256sum -- "$store/$file")
+failures=0
 while IFS= read -r peer; do
     if [[ ! "$peer" =~ ^citic-recovery@[0-9.]+$ ]]; then exit 64; fi
-    ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
+    if ! ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
         -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$root/private/backup-known-hosts" \
-        -o IdentitiesOnly=yes -i private/backup-ssh "$peer" "$file $checksum" < "$store/$file"
+        -o IdentitiesOnly=yes -i private/backup-ssh "$peer" "$file $checksum" < "$store/$file"; then
+        printf 'Archive delivery to %s failed. The encrypted local copy is available.\n' "$peer" >&2
+        failures=1
+    fi
 done < private/backup-peers
 find "$store" -maxdepth 1 -type f -name 'nightly-????????T??????Z.archive.gz.age' -printf '%f\n' | sort -r | tail -n +8 \
     | while IFS= read -r old; do rm -- "$store/$old"; done
 printf 'Verified CITIC_VULNEWS backup %s %s\n' "$file" "$checksum"
+exit "$failures"
