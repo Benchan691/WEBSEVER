@@ -745,6 +745,17 @@ pub fn start(state: AppState) {
         loop {
             timer.tick().await;
             if state.cfg.production_ha() {
+                let _update_lock = if let Some(path) = std::env::var_os("CITIC_VULNEWS_MAIL_LOCK") {
+                    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+                        continue;
+                    };
+                    if file.try_lock().is_err() {
+                        continue;
+                    }
+                    Some(file)
+                } else {
+                    None
+                };
                 lease::run(&state, owner, tick(&state)).await;
             } else {
                 tick(&state).await;

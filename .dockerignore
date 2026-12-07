@@ -1,0 +1,11 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!config/
+!config/**
+!templates/
+!templates/**
+!static/
+!static/**

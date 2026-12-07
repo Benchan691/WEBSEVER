@@ -14,6 +14,8 @@ else
 fi
 exec 9> "$root/state/crawler.lock"
 flock -n 9 || exit 0
+gate=/usr/local/libexec/citic-vulnews-update/node.py
+if [[ -x "$gate" ]] && ! "$gate" crawler-allowed; then exit 0; fi
 transfer="$(mktemp -d "$root/state/crawler-transfer.XXXXXXXX")"
 token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 leased=0

@@ -8,6 +8,8 @@ store="$root/state/nightly"
 mkdir -p "$store"
 exec 9> "$store/.backup.lock"
 flock -n 9
+gate=/usr/local/libexec/citic-vulnews-update/node.py
+if [[ -x "$gate" ]] && ! "$gate" backup-allowed; then exit 0; fi
 if [[ ${1-} == --fallback ]]; then
     inbox=/opt/citic-vulnews-recovery/archives
     if [[ -d "$inbox" ]] && find "$inbox" -maxdepth 1 -type f -name 'nightly-????????T??????Z.archive.gz.age' \

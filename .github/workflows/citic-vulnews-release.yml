@@ -1,0 +1,48 @@
+name: Build CITIC_VULNEWS release
+
+on:
+  push:
+    tags:
+      - 'citic-vulnews-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged production source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read the pinned crawler commit
+        id: inputs
+        run: |
+          revision="$(jq -er '.crawler_commit | select(test("^[0-9a-f]{40}$"))' deploy/citic-vulnews/update/release-inputs.json)"
+          echo "crawler=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out Cyberclawer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Benchan691/cyberclawer
+          ref: '${{ steps.inputs.outputs.crawler }}'
+          path: crawler-source
+          persist-credentials: false
+      - name: Verify updater and web tests
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy/citic-vulnews/update
+          cargo test --locked
+      - name: Package release artifacts
+        env:
+          TAG: '${{ github.ref_name }}'
+        run: |
+          mv crawler-source "$RUNNER_TEMP/citic-crawler"
+          PYTHONDONTWRITEBYTECODE=1 python3 deploy/citic-vulnews/update/build-release.py "$TAG" "$RUNNER_TEMP/citic-crawler" "$RUNNER_TEMP/citic-release"
+      - name: Create an unpublished GitHub release
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          TAG: '${{ github.ref_name }}'
+        run: |
+          gh release create "$TAG" --verify-tag --draft --title "CITIC_VULNEWS $TAG" --generate-notes "$RUNNER_TEMP/citic-release/"*

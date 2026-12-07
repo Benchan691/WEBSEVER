@@ -74,10 +74,12 @@ services:
       PILOT_REPLICA_READINESS: "1"
       RUST_DURABLE_REPORT_JOBS: "1"
       PILOT_MAINTENANCE_ALERTS: "true"
+      CITIC_VULNEWS_MAIL_LOCK: /run/citic-vulnews-update/mail.lock
     extra_hosts: *mongo-hosts
     volumes:
       - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
       - ./private/operations:/run/pilot/operations:ro
+      - ./state/update-worker/mail.lock:/run/citic-vulnews-update/mail.lock
     ports:
       - "127.0.0.1:29100:9100"
 
