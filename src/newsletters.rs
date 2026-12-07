@@ -42,6 +42,20 @@ pub(crate) fn validate_email_settings(input: &Value) -> Result<Option<Value>, &'
 }
 
 pub(crate) fn email_preview_sample(source: &str) -> Value {
+    if matches!(source, "bleepingcomputer" | "the_hacker_news") {
+        return json!({
+            "title": "Example Gateway security update",
+            "severity": "Critical",
+            "cve_ids": ["CVE-2026-12345"],
+            "source": {"provider": source, "detail_url": "https://example.test/security-update"},
+            "details": {
+                "intro": "The vendor released a security update for Example Gateway.",
+                "impact": ["The gateway can stop responding."],
+                "systems_affected": ["Example Gateway 1.0"],
+                "solutions": "Update to Example Gateway 1.1."
+            }
+        });
+    }
     json!({
         "title": "Example security advisory",
         "severity": "High",

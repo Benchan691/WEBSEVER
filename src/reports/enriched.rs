@@ -224,6 +224,7 @@ fn source_text(record: &Value, title: &str) -> String {
         "vulName",
         "description",
         "descriptions",
+        "source_summary",
         "summary",
         "overview",
         "content",

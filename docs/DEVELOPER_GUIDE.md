@@ -101,7 +101,7 @@ flowchart LR
 
 ### 2.1 Main technologies
 
-The package is `webserver-rust`, version `0.1.0`, using Rust edition 2024. The Docker builder and installer target Rust 1.91; exact dependency resolution is recorded in [Cargo.lock](../Cargo.lock).
+The package is `webserver-rust`, version `0.1.2`, using Rust edition 2024. The Docker builder and installer target Rust 1.91; exact dependency resolution is recorded in [Cargo.lock](../Cargo.lock).
 
 | Area | Library or approach |
 | --- | --- |

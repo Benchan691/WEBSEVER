@@ -588,7 +588,6 @@ fn news_excerpt(value: &str) -> String {
 
 pub fn template_name(source: &str) -> &'static str {
     match source {
-        "bleepingcomputer" | "the_hacker_news" => "newsletters/cybersecurity_news.html",
         "github_advisory" => "newsletters/github_advisory.html",
         "hpe" => "newsletters/hpe.html",
         "nvd" => "newsletters/nvd.html",
@@ -612,6 +611,7 @@ pub(crate) fn normalize_with_email_settings(
         .get("details")
         .filter(|v| v.is_object())
         .unwrap_or(&null);
+    let publisher_news = matches!(source, "bleepingcomputer" | "the_hacker_news");
     let mut title = text(&document["title"]);
     if title.is_empty() {
         title = first(details, &null, &["title", "advisory_title", "vulName"]);
@@ -964,12 +964,42 @@ pub(crate) fn normalize_with_email_settings(
                 extras.insert(key.into(), value);
             }
         }
-        "hkcert" => {
+        "hkcert" | "bleepingcomputer" | "the_hacker_news" => {
             table = table_from_objects(&details["table"]);
             affected = values(&details["systems_affected"]);
             recommendations = values(&details["solutions"]);
             reference_values = values(&details["solution_links"]);
             related_values = values(&details["related_links"]);
+            if publisher_news {
+                reference_values.extend(values(&details["reference_links"]));
+                let normalized = details["ai_normalization"].is_object();
+                let summary = if normalized {
+                    text(&details["source_summary"])
+                } else {
+                    text(&details["summary"])
+                };
+                let excerpt = [summary, text(&details["content"]), overview.clone()]
+                    .into_iter()
+                    .find(|value| !value.is_empty())
+                    .unwrap_or_default();
+                let excerpt = news_excerpt(&excerpt);
+                if overview.is_empty() {
+                    overview.clone_from(&excerpt);
+                } else if !normalized && text(&details["intro"]).is_empty() {
+                    overview = news_excerpt(&overview);
+                }
+                show_affected = !affected.is_empty();
+                show_recommendations = !recommendations.is_empty();
+                let blocks: Vec<Value> = overview
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(|line| json!({"kind":"paragraph", "text":line}))
+                    .collect();
+                extras.insert("overview_blocks".into(), json!(blocks));
+                extras.insert("article_excerpt".into(), json!(excerpt));
+                extras.insert("publisher".into(), json!(crate::source_categories::display_name(source)));
+            }
         }
         "huawei_sa" => {
             affected = all(details, document, &["affected_products"]);
@@ -1064,60 +1094,6 @@ pub(crate) fn normalize_with_email_settings(
                 extras.insert("overview_blocks".into(), json!(content));
             }
             affected_table = splunk::product_status(details);
-        }
-        "bleepingcomputer" | "the_hacker_news" => {
-            let publisher = crate::source_categories::display_name(source);
-            let content = first(details, document, &["content", "summary"]);
-            if !content.is_empty() {
-                overview = content;
-            }
-            let summary = first(details, document, &["summary"]);
-            let excerpt = if summary.is_empty() {
-                &overview
-            } else {
-                &summary
-            };
-            let article_url = document["source"]["detail_url"]
-                .as_str()
-                .and_then(|url| reqwest::Url::parse(url).ok())
-                .filter(|url| url.scheme() == "https" && url.has_host())
-                .map(|url| url.to_string());
-            extras.insert("publisher".into(), json!(publisher));
-            extras.insert("article_excerpt".into(), json!(news_excerpt(excerpt)));
-            extras.insert("article_url".into(), json!(article_url));
-            severity.clear();
-            show_severity = false;
-            affected.clear();
-            show_affected = false;
-            recommendations.clear();
-            show_recommendations = false;
-            let blocks: Vec<Value> = overview
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(|line| json!({"kind":"paragraph", "text":line}))
-                .collect();
-            extras.insert("overview_blocks".into(), json!(blocks));
-            let published = &document["published_at"];
-            let updated = &document["updated_at"];
-            let rows: Vec<Value> = [
-                ("Author", &details["author"]),
-                ("Topics", &details["categories"]),
-                ("Published (UTC)", published),
-                (
-                    "Updated (UTC)",
-                    if updated != published { updated } else { &null },
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(label, value)| {
-                let value = values(value).join(", ");
-                (!value.is_empty()).then(|| json!([label, value]))
-            })
-            .collect();
-            if !rows.is_empty() {
-                table = json!({"headers":["Article information", "Details"], "rows":rows});
-            }
         }
         "wiz" => {
             overview = first(details, &null, &["content", "summary"]);
@@ -1409,13 +1385,17 @@ pub(crate) fn normalize_with_email_settings(
         cves.insert(0, id.clone());
     }
     let mut score = cvss_string(document, details);
-    if source == "hkcert" {
+    if source == "hkcert" || publisher_news {
         impacts = values(&details["impact"]);
         severity = values(&details["risk_level"]);
         if severity.is_empty() {
             severity = values(&document["severity"]);
         }
-        show_impacts = true;
+        show_impacts = !publisher_news || !impacts.is_empty();
+        if publisher_news {
+            show_severity = !severity.is_empty();
+            score.clear();
+        }
     }
     if source == "wiz" {
         impacts = values(&details["impact"]);
@@ -1429,14 +1409,6 @@ pub(crate) fn normalize_with_email_settings(
     if source == "wiz" {
         labels["overview"] = json!("Article:");
         labels["affected"] = json!("Targeted technologies:");
-    }
-    if matches!(source, "bleepingcomputer" | "the_hacker_news") {
-        labels["overview"] = json!(if source == "bleepingcomputer" {
-            "Summary:"
-        } else {
-            "Article:"
-        });
-        score.clear();
     }
     if title.is_empty() {
         title = "Security Advisory".into();

@@ -1519,6 +1519,7 @@ fn profile_filter(filters: &Value, physical_collection: &str) -> Document {
                 "details.description",
                 "details.descriptions.value",
                 "details.summary",
+                "details.source_summary",
                 "details.content",
                 "details.categories",
                 "details.threat_type",

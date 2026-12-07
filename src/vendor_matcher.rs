@@ -187,6 +187,7 @@ fn segments(document: &Value) -> Vec<(String, String)> {
         &["details", "description"],
         &["details", "descriptions"],
         &["details", "summary"],
+        &["details", "source_summary"],
         &["details", "content"],
         &["details", "targeted_technologies"],
         &["details", "containers", "cna", "descriptions"],

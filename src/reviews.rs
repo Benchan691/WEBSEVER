@@ -284,6 +284,7 @@ fn filter<'a>(input: impl Into<FilterInput<'a>>) -> Result<Document, String> {
             "details.description",
             "details.descriptions.value",
             "details.summary",
+            "details.source_summary",
             "details.content",
             "details.threat_type",
             "details.actors",

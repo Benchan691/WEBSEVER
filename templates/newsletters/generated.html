@@ -26,7 +26,7 @@
     <h1><b>{{ newsletter.title }}</b></h1>
 
     {% elif field == 'collection' %}
-    <p><b>{{ newsletter.labels.collection }}</b> {{ newsletter.collection }}</p>
+    <p><b>{{ newsletter.labels.collection }}</b> {{ newsletter.publisher or newsletter.collection }}</p>
 
     {% elif field == 'overview' %}
     <p><b>{{ newsletter.labels.overview }}</b></p>

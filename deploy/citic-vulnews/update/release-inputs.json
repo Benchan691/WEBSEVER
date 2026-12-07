@@ -1,7 +1,9 @@
 {
-  "crawler_commit": "eff4ded8d77030a2f773dd4471d9a9a89557e575",
+  "crawler_commit": "d5c1546494f1e587c0a3b47de722ef590b683357",
   "ingress_image": "nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3",
   "mongo_image": "mongo@sha256:b6421fd6d1c5ded6377b397d8983e2f82e2100dc5123332dcfda2065a472be5b",
-  "compatible_from": ["installed-baseline"],
+  "compatible_from": [
+    "installed-baseline"
+  ],
   "mongo_rollback_verified": false
 }
