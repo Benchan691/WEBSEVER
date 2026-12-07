@@ -44,8 +44,9 @@ if (action === 'status' || action === 'cluster-status') {
     const web = connection.getDB('web');
     const vuln = connection.getDB('vulnerabilities');
     if (action === 'jobs') {
-        const crawler = vuln.__citic_crawler.findOne({_id: 'lease'});
-        const activeCrawler = vuln.__citic_crawler.findOne({
+        const crawlerLeases = vuln.getCollection('__citic_crawler');
+        const crawler = crawlerLeases.findOne({_id: 'lease'});
+        const activeCrawler = crawlerLeases.findOne({
             _id: 'lease', $expr: {$gt: ['$expires', '$$NOW']},
         });
         const attempts = web.ha_mail_attempts.findOne({
