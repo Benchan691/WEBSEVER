@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from release import ASSETS, NAMESPACE, read_json, require, version, verify_asset
+from release import ASSETS, IMAGE_FORMAT, NAMESPACE, read_json, require, version, verify_asset
 
 REPO = "Benchan691/WEBSEVER"
 
@@ -28,6 +28,7 @@ def main():
         gh("download", options.tag, "--dir", tmp, "--pattern", "release.json", "--pattern", "*.tar.gz")
         manifest = read_json(root / "release.json")
         require(manifest["tag"] == options.tag and manifest["schema"] == 1
+                and manifest["image_format"] == IMAGE_FORMAT
                 and set(manifest["assets"]) == ASSETS, "Draft manifest differs from requested release")
         for filename, artifact in manifest["assets"].items():
             verify_asset(root / filename, artifact)

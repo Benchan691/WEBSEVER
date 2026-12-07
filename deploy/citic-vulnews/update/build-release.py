@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tarfile
 
-from release import COMMIT, MAX_ASSET, OPS, SHA, digest, image_ref, require, version, write_json
+from release import COMMIT, IMAGE_FORMAT, MAX_ASSET, OPS, SHA, digest, image_fingerprint, image_ref, require, version, write_json
 
 
 def run(*args, cwd=None):
@@ -17,7 +17,7 @@ def run(*args, cwd=None):
 
 
 def save_image(ref, destination):
-    with subprocess.Popen(["docker", "save", ref], stdout=subprocess.PIPE) as process:
+    with subprocess.Popen(["docker", "save", "--platform", "linux/amd64", ref], stdout=subprocess.PIPE) as process:
         with gzip.open(destination, "wb", compresslevel=4) as output:
             shutil.copyfileobj(process.stdout, output, length=1024 * 1024)
         require(process.wait() == 0, f"Docker could not save {ref}")
@@ -59,7 +59,7 @@ def main():
     require(patch, "Only a MongoDB 7.0 patch image can be released")
     images = {}
     for name, ref in refs.items():
-        images[name] = run("docker", "image", "inspect", "--format", "{{.Id}}", ref)
+        images[name] = image_fingerprint(json.loads(run("docker", "image", "inspect", ref))[0])
         save_image(ref, args.destination / (name + ".tar.gz"))
     with tarfile.open(args.destination / "ops.tar.gz", "w:gz") as tar:
         for name in OPS:
@@ -73,7 +73,7 @@ def main():
               for path in args.destination.glob("*.tar.gz")}
     require(all(item["size"] <= MAX_ASSET for item in assets.values()), "A release asset exceeds GitHub's limit")
     write_json(args.destination / "release.json", {
-        "schema": 1, "tag": args.tag, "assets": assets, "images": images,
+        "schema": 1, "tag": args.tag, "assets": assets, "images": images, "image_format": IMAGE_FORMAT,
         "commits": {"web": web, "crawler": crawler, "operations": web},
         "compatible_from": inputs["compatible_from"], "mongo_version": patch.group(1),
         "mongo_rollback_verified": inputs["mongo_rollback_verified"],

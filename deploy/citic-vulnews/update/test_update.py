@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from coordinator import Coordinator
 from node import MONGO_ROLES, WEB_ROLES, Node
-from release import ASSETS, COMPONENTS, UpdateError, digest, receive, verified_manifest, write_json
+from release import ASSETS, IMAGE_FORMAT, COMPONENTS, UpdateError, digest, image_fingerprint, receive, verified_manifest, write_json
 
 TAG = "citic-vulnews-v1.0.0"
 MANIFEST = {"tag": TAG, "mongo_rollback_verified": True, "mongo_version": "7.0.41",
@@ -91,6 +91,7 @@ class UpdateTests(unittest.TestCase):
             entry.write_bytes(b"abc")
             manifest = {
                 **MANIFEST, "schema": 1, "compatible_from": ["installed-baseline"],
+                "image_format": IMAGE_FORMAT,
                 "commits": {key: "a" * 40 for key in ("crawler", "web", "operations")},
                 "images": {name: "sha256:" + "b" * 64 for name in COMPONENTS},
                 "assets": {name: {"sha256": digest(entry), "size": 3} for name in ASSETS},
@@ -106,6 +107,14 @@ class UpdateTests(unittest.TestCase):
             body.write_bytes(body.read_bytes() + b" ")
             with self.assertRaisesRegex(UpdateError, "signature"):
                 verified_manifest(root, allowed, TAG)
+
+    def test_image_identity_is_portable_across_engine_versions(self):
+        common = {"Os": "linux", "Architecture": "amd64", "RootFS": {"Layers": ["sha256:" + "b" * 64]}}
+        classic = {**common, "Id": "sha256:config", "Config": {"Entrypoint": ["app"], "User": "", "Tty": False}}
+        containerd = {**common, "Id": "sha256:index", "Config": {"Entrypoint": ["app"]}}
+        self.assertEqual(image_fingerprint(classic), image_fingerprint(containerd))
+        containerd["Config"]["Env"] = ["PORT=9100"]
+        self.assertNotEqual(image_fingerprint(classic), image_fingerprint(containerd))
 
     def test_updates_mongo_secondaries_before_primary_and_web_standby_first(self):
         with tempfile.TemporaryDirectory() as tmp:

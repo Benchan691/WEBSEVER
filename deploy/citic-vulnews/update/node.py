@@ -18,7 +18,7 @@ import tarfile
 import time
 
 from release import (
-    ARCHIVE, ASSETS, OPS, COMPONENTS, UpdateError, atomic, digest, image_ref,
+    ARCHIVE, ASSETS, OPS, COMPONENTS, UpdateError, atomic, digest, image_fingerprint, image_ref,
     read_json, receive, require, verified_manifest, verify_asset, version, write_json,
 )
 
@@ -152,15 +152,18 @@ class Node:
 
     def get_image(self, ref):
         try:
-            return command("docker", "image", "inspect", "--format", "{{.Id}}", ref).decode().strip()
+            data = command("docker", "image", "inspect", ref)
         except UpdateError:
             return None
+        return image_fingerprint(json.loads(data)[0])
 
     def running(self, name):
         value = command("docker", "inspect", "--format", "{{.Image}} {{.State.Running}}",
                         PREFIX + name + "-1").decode().split()
         require(len(value) == 2 and value[1] == "true", f"{name} container is not running")
-        return value[0]
+        image = self.get_image(value[0])
+        require(image is not None, f"Running {name} image cannot be inspected")
+        return image
 
     def tls_node(self, role=None):
         role = role or self.role
@@ -285,8 +288,9 @@ class Node:
             wanted = manifest["images"][name]
             ref = image_ref(name, tag)
             if self.get_image(ref) is None:
-                if self.get_image(wanted) == wanted:
-                    command("docker", "tag", wanted, ref)
+                installed = self.env()[IMAGE_ENV[name]]
+                if self.get_image(installed) == wanted:
+                    command("docker", "tag", installed, ref)
                 else:
                     archive = folder / f"{name}.tar.gz"
                     verify_asset(archive, manifest["assets"][archive.name])

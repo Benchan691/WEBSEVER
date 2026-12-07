@@ -36,6 +36,7 @@ OPS = {
 }
 ASSETS = {f"{name}.tar.gz" for name in (*COMPONENTS, "ops")}
 MAX_ASSET = (2 << 30) - 1
+IMAGE_FORMAT = "docker-runtime-v1"
 
 
 class UpdateError(RuntimeError):
@@ -57,6 +58,24 @@ def image_ref(name, tag):
     version(tag)
     require(name in COMPONENTS, "Unknown image component")
     return f"citic-vulnews/{name}:{tag.removeprefix('citic-vulnews-')}"
+
+
+def image_fingerprint(image):
+    """Identify the same runnable image across classic and containerd stores."""
+    # Engine 24 reports the config digest as .Id. Engine 29 can report an
+    # index/manifest digest for the same image. Compare immutable rootfs
+    # layers and the portable image config under both API versions.
+    layers = image["RootFS"]["Layers"]
+    require(image["Os"] == "linux" and image["Architecture"] == "amd64" and layers,
+            "Expected a linux/amd64 image with immutable rootfs layers")
+    fields = (
+        "User", "Entrypoint", "Cmd", "WorkingDir", "Env", "ExposedPorts", "Volumes",
+        "Labels", "StopSignal", "Healthcheck", "Shell", "ArgsEscaped", "OnBuild",
+    )
+    config = {field: image["Config"].get(field) or None for field in fields}
+    payload = json.dumps([image["Os"], image["Architecture"], layers, config],
+                         sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
 def digest(path):
@@ -105,7 +124,8 @@ def verified_manifest(folder, allowed_signers, tag):
         ], stdin=stream, capture_output=True, timeout=10)
     require(checked.returncode == 0, "Release signature did not verify")
     manifest = read_json(body)
-    require(manifest.get("schema") == 1 and manifest.get("tag") == tag, "Release tag or schema differs")
+    require(manifest.get("schema") == 1 and manifest.get("tag") == tag
+            and manifest.get("image_format") == IMAGE_FORMAT, "Release tag or schema differs")
     version(tag)
     sources = manifest.get("commits", {})
     require(set(sources) == {"web", "crawler", "operations"} and
