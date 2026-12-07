@@ -61,7 +61,9 @@ python3 -m unittest discover -s tests -p 'test_setup.py' -v
    ```
 
 4. Set the Zimbra URL and SMTP settings. Keep `ZIMBRA_VERIFY_TLS=true` in production.
-5. Run `cargo run --release` and open `http://localhost:9100`.
+5. Run `cargo run --release` and open `http://localhost:9100`. Set
+   `BIND_ADDRESS=127.0.0.1` to listen only on this computer. Deployments that
+   omit `BIND_ADDRESS` continue to listen on all IPv4 interfaces.
 
 The first startup creates unique username and email indexes and bootstraps one local administrator in `web.accounts`. It does not copy records from the legacy collections. Local administrator login is `/login/local`; normal users submit their full Zimbra email address and password at `/login`.
 

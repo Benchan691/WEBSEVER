@@ -382,7 +382,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if scheduler_enabled {
         scheduler::start(state.clone());
     }
-    let address = format!("0.0.0.0:{}", state.cfg.port);
+    let address = std::env::var("BIND_ADDRESS")
+        .unwrap_or_else(|_| "0.0.0.0".to_owned())
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "BIND_ADDRESS must be an IP address")?;
+    let address = std::net::SocketAddr::new(address, state.cfg.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!("Rust server listening on {address}");
     let app = Router::new()
