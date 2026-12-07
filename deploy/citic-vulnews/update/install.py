@@ -56,6 +56,23 @@ def allow_peer(public_key, source):
     temp.unlink()
 
 
+def update_service(*, immediate=False):
+    description = "manually requested immediate update" if immediate else "approved rolling update"
+    action = "run-now" if immediate else "run"
+    return f"""[Unit]
+Description=CITIC_VULNEWS {description}
+Wants=network-online.target
+After=network-online.target docker.service snap.docker.dockerd.service
+
+[Service]
+Type=oneshot
+ExecStart={ENTRY} {action}
+TimeoutStartSec=2h
+UMask=0077
+Environment=PATH=/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+"""
+
+
 def principal_units(controller):
     unit("update-watchdog.service", f"""[Unit]
 Description=CITIC_VULNEWS expired update hold recovery
@@ -77,18 +94,8 @@ AccuracySec=5s
 WantedBy=timers.target
 """)
     if controller:
-        unit("update.service", f"""[Unit]
-Description=CITIC_VULNEWS approved rolling update
-Wants=network-online.target
-After=network-online.target docker.service snap.docker.dockerd.service
-
-[Service]
-Type=oneshot
-ExecStart={ENTRY} run
-TimeoutStartSec=2h
-UMask=0077
-Environment=PATH=/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-""")
+        unit("update.service", update_service())
+        unit("update-now.service", update_service(immediate=True))
         unit("update.timer", """[Unit]
 Description=Check for an approved CITIC_VULNEWS release after backups
 

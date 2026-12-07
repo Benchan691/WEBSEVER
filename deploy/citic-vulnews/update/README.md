@@ -36,6 +36,21 @@ IDs. MongoDB rollback uses the same rolling order and the existing volumes.
    release failed after changing a node or was rolled back, publish a higher
    corrected tag.
 
+## Update production from a terminal
+
+Run `sudo citic-vulnews-update` on the coordinator and choose a mode.
+
+- **1. 立即更新** starts a systemd job immediately, including outside the
+  maintenance window. It continues if SSH disconnects. Release signature,
+  image, health, and same-day backup checks still apply.
+- **2. 維護窗口更新** starts the regular job when the window is open.
+  Outside the window, it shows the next timer run in Hong Kong time. The
+  timer checks for the newest eligible release at 03:30 each day.
+- **0. 取消** closes the menu.
+
+For a manual immediate update, view its results with
+`sudo journalctl -u citic-vulnews-update-now.service -n 30 --no-pager`.
+
 ## Inspect production
 
 On the coordinator:

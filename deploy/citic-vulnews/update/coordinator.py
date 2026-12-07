@@ -23,6 +23,9 @@ from node import LIB, MONGO_ROLES, STATE, WEB_ROLES, lock, wait_for
 
 CONFIG = Path("/etc/citic-vulnews-update/controller.json")
 HK = ZoneInfo("Asia/Hong_Kong")
+UPDATE_SERVICE = "citic-vulnews-update.service"
+IMMEDIATE_SERVICE = "citic-vulnews-update-now.service"
+UPDATE_TIMER = "citic-vulnews-update.timer"
 
 
 class Deferred(UpdateError):
@@ -68,9 +71,10 @@ def upload(argv, request, path=None, timeout=300):
 
 
 class Coordinator:
-    def __init__(self, config, state=STATE):
+    def __init__(self, config, state=STATE, *, immediate=False):
         self.config = config
         self.state = state
+        self.immediate = immediate
         self.status_file = state / "status.json"
         self.record = read_json(self.status_file) if self.status_file.exists() else {
             "current": "installed-baseline", "previous": None, "pending": None, "failed": [],
@@ -237,6 +241,8 @@ class Coordinator:
             self.node(role, "hold", tag=tag, crawler=enabled, backup=enabled)
 
     def check_window(self):
+        if self.immediate:
+            return
         now = dt.datetime.now(HK).time()
         start = dt.time.fromisoformat(self.config["window_start"])
         stop = dt.time.fromisoformat(self.config["window_end"])
@@ -255,6 +261,8 @@ class Coordinator:
     def web_change(self, tag, target, groups, *, rollback=False):
         other = next(role for role in WEB_ROLES if role != target)
         self.node(other, "readyz")
+        if not rollback:
+            self.check_window()
         for role in WEB_ROLES:
             self.node(role, "drain", tag=tag, target=target)
         wait_for(lambda: all(self.node(role, "route") == other
@@ -275,6 +283,8 @@ class Coordinator:
         self.node(other, "readyz")
         self.node(other, "route")
         withdraw = self.current_vip() == target
+        if not rollback:
+            self.check_window()
         if withdraw:
             self.node(target, "vip", tag=tag, pause=True)
             wait_for(lambda: self.current_vip() == other, 20, "VIP did not move to the other web node")
@@ -295,11 +305,15 @@ class Coordinator:
     def roll_mongo(self, tag, roles, *, rollback=False):
         remaining = set(roles)
         while remaining:
+            if not rollback:
+                self.check_window()
             self.holds(tag, True)
             leader = self.mongo_status(require_all=not rollback)
             options = [role for role in ("third", "standby", "primary") if role in remaining and role != leader]
             if not options:
                 require(remaining == {leader}, "No safe MongoDB step is available")
+                if not rollback:
+                    self.check_window()
                 # A network close can be the success outcome of replSetStepDown.
                 try:
                     self.node(leader, "step-down", tag=tag)
@@ -444,17 +458,58 @@ class Coordinator:
         self.activate(manifest["tag"], changes, manifest, report)
 
 
-def main():
+def update_menu(controller):
+    require(sys.stdin.isatty(), "Open an interactive terminal for the update menu, or pass a command such as check")
+    start, stop = controller.config["window_start"], controller.config["window_end"]
+    log(f"CITIC_VULNEWS 正式更新（香港時間 {start}–{stop} 為維護窗口）")
+    log("1. 立即更新\n2. 維護窗口更新\n0. 取消")
+    while True:
+        try:
+            choice = input("請選擇 [1/2/0] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            choice = "0"
+        if choice in ("0", "1", "2"):
+            break
+        log("請輸入 1、2 或 0。")
+    if choice == "0":
+        log("已取消。")
+        return
+    if choice == "2":
+        try:
+            controller.check_window()
+        except Deferred:
+            log("目前不在維護窗口。以下是自動更新排程（香港時間）。")
+            subprocess.run(
+                ["/usr/bin/systemctl", "list-timers", "--all", "--full", "--no-pager", UPDATE_TIMER],
+                env={**os.environ, "TZ": HK.key}, timeout=15, check=True,
+            )
+            return
+    service = IMMEDIATE_SERVICE if choice == "1" else UPDATE_SERVICE
+    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", service], timeout=15, check=True)
+    log("已提交更新工作。查看執行結果可用以下指令。")
+    log(f"sudo journalctl -u {service} -n 30 --no-pager")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "status", "initialize", "run", "rollback"))
-    args = parser.parse_args()
+    parser.add_argument("command", nargs="?", default="menu",
+                        choices=("menu", "check", "status", "initialize", "run", "run-now", "rollback"))
+    args = parser.parse_args(argv)
     os.umask(0o077)
     require(os.geteuid() == 0, "Run using sudo on the update coordinator")
-    controller = Coordinator(read_json(CONFIG))
+    config = read_json(CONFIG)
+    if args.command == "menu":
+        update_menu(Coordinator(config, STATE))
+        return
     if args.command == "status":
+        controller = Coordinator(config, STATE)
         log(json.dumps(controller.record, indent=2, sort_keys=True))
         return
+    immediate = args.command == "run-now"
+    if immediate:
+        log("Manual immediate update requested; release and preflight checks apply")
     with lock(STATE / "controller.lock"):
+        controller = Coordinator(config, STATE, immediate=immediate)
         if args.command in ("check", "initialize"):
             report = controller.check()
             if args.command == "initialize":
@@ -462,7 +517,7 @@ def main():
                 controller.save(expected=controller.expected(report["nodes"]), last="Installed baseline",
                                 last_check=dt.datetime.now(HK).isoformat())
             log(json.dumps(report, indent=2, sort_keys=True))
-        elif args.command == "run":
+        elif args.command in ("run", "run-now"):
             controller.run()
         else:
             controller.rollback()
@@ -473,6 +528,6 @@ if __name__ == "__main__":
         main()
     except Deferred as error:
         log(f"Update deferred: {error}")
-    except (UpdateError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+    except (UpdateError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         log(f"Update failed: {error}")
         raise SystemExit(1)

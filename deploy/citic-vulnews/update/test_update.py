@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from datetime import datetime
 import io
 import subprocess
 import tempfile
@@ -5,8 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from coordinator import Coordinator
-from node import MONGO_ROLES, WEB_ROLES, Node
+from coordinator import Coordinator, Deferred, HK, IMMEDIATE_SERVICE, UPDATE_SERVICE, UPDATE_TIMER, main, update_menu
+from node import MONGO_ROLES, WEB_ROLES, Node, lock
+from install import ENTRY, principal_units, update_service
 from release import ASSETS, IMAGE_FORMAT, COMPONENTS, UpdateError, digest, image_fingerprint, receive, verified_manifest, write_json
 
 TAG = "citic-vulnews-v1.0.0"
@@ -15,8 +18,9 @@ MANIFEST = {"tag": TAG, "mongo_rollback_verified": True, "mongo_version": "7.0.4
 
 
 class RolloutFixture(Coordinator):
-    def __init__(self, path):
-        super().__init__({"repository": "example/portal"}, path)
+    def __init__(self, path, *, immediate=False):
+        super().__init__({"repository": "example/portal", "window_start": "03:30", "window_end": "05:30"},
+                         path, immediate=immediate)
         (path / "downloads").mkdir()
         self.events = []
         self.failed_group = None
@@ -187,6 +191,154 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "quorum"):
             Coordinator.have_quorum(status)
         self.assertEqual(Coordinator.have_quorum(status, require_all=False), "primary")
+
+
+class UpdateMenuTests(unittest.TestCase):
+    config = {"repository": "example/portal", "window_start": "03:30", "window_end": "05:30"}
+    outside = datetime(2026, 12, 8, 12, 0, tzinfo=HK)
+    inside = datetime(2026, 12, 8, 3, 30, tzinfo=HK)
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.state = Path(state.name)
+        self.controller = Coordinator(self.config, self.state)
+
+    def menu(self, choices, now):
+        with (
+            patch("coordinator.dt.datetime") as clock,
+            patch("coordinator.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=choices),
+            patch("coordinator.subprocess.run") as systemctl,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            clock.now.return_value = now
+            update_menu(self.controller)
+        return systemctl, output.getvalue()
+
+    def test_immediate_menu_starts_background_unit_outside_window(self):
+        systemctl, output = self.menu(["1"], self.outside)
+        systemctl.assert_called_once_with(
+            ["/usr/bin/systemctl", "start", "--no-block", IMMEDIATE_SERVICE], timeout=15, check=True,
+        )
+        self.assertIn(IMMEDIATE_SERVICE, output)
+
+    def test_window_menu_starts_regular_unit_inside_window(self):
+        systemctl, _ = self.menu(["2"], self.inside)
+        systemctl.assert_called_once_with(
+            ["/usr/bin/systemctl", "start", "--no-block", UPDATE_SERVICE], timeout=15, check=True,
+        )
+
+    def test_window_menu_only_shows_timer_outside_window(self):
+        systemctl, output = self.menu(["2"], self.outside)
+        systemctl.assert_called_once()
+        args, kwargs = systemctl.call_args
+        self.assertEqual(args[0], ["/usr/bin/systemctl", "list-timers", "--all", "--full", "--no-pager", UPDATE_TIMER])
+        self.assertEqual(kwargs["env"]["TZ"], "Asia/Hong_Kong")
+        self.assertIn("自動更新排程", output)
+        self.assertFalse(self.controller.status_file.exists())
+
+    def test_cancel_has_no_effect_after_invalid_input_or_terminal_close(self):
+        for choices in (["mistyped", "0"], [EOFError()], [KeyboardInterrupt()]):
+            with self.subTest(choices=choices):
+                systemctl, output = self.menu(choices, self.outside)
+                systemctl.assert_not_called()
+                self.assertIn("已取消", output)
+                self.assertFalse(self.controller.status_file.exists())
+
+    def test_menu_rejects_noninteractive_input(self):
+        with patch("coordinator.sys.stdin.isatty", return_value=False), patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(UpdateError, "interactive terminal"):
+                update_menu(self.controller)
+        prompt.assert_not_called()
+
+    def test_automatic_and_manual_worker_use_the_same_lock_without_a_prompt(self):
+        settings = self.state / "controller.json"
+        write_json(settings, self.config)
+        with (
+            patch("coordinator.CONFIG", settings),
+            patch("coordinator.STATE", self.state),
+            patch("coordinator.os.geteuid", return_value=0),
+            patch("coordinator.os.umask"),
+            patch("builtins.input") as prompt,
+            patch.object(Coordinator, "run", autospec=True) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            with lock(self.state / "controller.lock"):
+                for command in ("run", "run-now"):
+                    with self.assertRaisesRegex(UpdateError, "Busy: controller.lock"):
+                        main([command])
+            run.assert_not_called()
+            for command, expected in (("run", False), ("run-now", True)):
+                with self.subTest(command=command):
+                    main([command])
+                    self.assertEqual(run.call_args.args[0].immediate, expected)
+        prompt.assert_not_called()
+
+    def test_window_end_only_defers_the_regular_worker(self):
+        with patch("coordinator.dt.datetime") as clock:
+            clock.now.return_value = self.inside
+            self.controller.check_window()
+            clock.now.return_value = self.inside.replace(hour=5)
+            with self.assertRaises(Deferred):
+                self.controller.check_window()
+            Coordinator(self.config, self.state, immediate=True).check_window()
+
+    def test_immediate_worker_keeps_release_and_same_day_backup_checks(self):
+        controller = Coordinator(self.config, self.state, immediate=True)
+        with (
+            patch.object(controller, "check") as check,
+            patch.object(controller, "eligible") as eligible,
+            patch.object(controller, "stage") as stage,
+            redirect_stdout(io.StringIO()),
+        ):
+            check.side_effect = UpdateError("Tonight's encrypted backup is missing")
+            with self.assertRaisesRegex(Deferred, "encrypted backup is missing"):
+                controller.run()
+            check.assert_called_once_with(tonight=True)
+            eligible.assert_not_called()
+            check.side_effect = None
+            eligible.return_value = None
+            controller.run()
+            self.assertEqual(controller.record["last"], "No approved compatible release")
+            eligible.side_effect = UpdateError("Release signature did not verify")
+            with self.assertRaisesRegex(UpdateError, "signature did not verify"):
+                controller.run()
+            stage.assert_not_called()
+        self.assertIsNone(controller.record["pending"])
+
+    def test_immediate_worker_runs_all_phases_outside_window(self):
+        controller = RolloutFixture(self.state, immediate=True)
+        changes = {"primary": {"web": True, "mongo": True},
+                   "standby": {"web": True, "mongo": True}, "third": {"mongo": True}}
+        manifest = {**MANIFEST, "images": {
+            **MANIFEST["images"], "crawler": "old-crawler", "ingress": "old-ingress",
+        }}
+        with (
+            patch.object(RolloutFixture, "check_window", Coordinator.check_window),
+            patch("coordinator.dt.datetime") as clock,
+            patch.object(controller, "eligible", return_value=({}, self.state, manifest)),
+            patch.object(controller, "stage", return_value=changes),
+            redirect_stdout(io.StringIO()),
+        ):
+            clock.now.return_value = self.outside
+            controller.run()
+        self.assertEqual(controller.record["current"], TAG)
+        self.assertIn(("step-down", "primary"), controller.events)
+        self.assertFalse(controller.holds_on)
+
+    def test_installer_keeps_automatic_service_and_timer_separate(self):
+        for controller in (True, False):
+            with self.subTest(controller=controller), patch("install.unit") as register:
+                principal_units(controller)
+                units = {args[0]: args[1] for args, _ in register.call_args_list}
+                self.assertEqual("update-now.service" in units, controller)
+                if controller:
+                    self.assertIn(f"ExecStart={ENTRY} run\n", units["update.service"])
+                    self.assertIn(f"ExecStart={ENTRY} run-now\n", units["update-now.service"])
+                    self.assertNotIn("[Install]", units["update-now.service"])
+                    self.assertNotIn("update-now.service", units["update.timer"])
+                    self.assertIn("03:30:00 Asia/Hong_Kong", units["update.timer"])
 
 
 if __name__ == "__main__":
