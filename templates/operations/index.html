@@ -1,6 +1,6 @@
 {% extends "layouts/base.html" %}
 {% block title %}{{ t('Operations') }}{% endblock %}
-{% block styles %}<link href="{{ url_for('static', filename='css/operations.css') }}" rel="stylesheet">{% endblock %}
+{% block styles %}<link href="{{ url_for('static', filename='css/operations.css') ~ '?v=20261210-source-scrape-counts' }}" rel="stylesheet">{% endblock %}
 {% block content %}
 <div class="container-fluid operations-page px-3 px-xl-4">
     <div class="d-flex justify-content-between align-items-center mb-3">
@@ -17,13 +17,13 @@
 
     <ul class="nav nav-tabs mb-4" id="operations-tabs" role="tablist">
         <li class="nav-item" role="presentation">
-            <button class="nav-link active" id="health-tab" data-bs-toggle="tab" data-bs-target="#health-panel" type="button" role="tab" aria-controls="health-panel" aria-selected="true">{{ t('Scheduler Health') }}</button>
+            <button class="nav-link active" id="health-tab" data-bs-toggle="tab" data-bs-target="#health-panel" type="button" role="tab" aria-controls="health-panel" aria-selected="true">{{ t('Health') }}</button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="newsletter-records-tab" data-bs-toggle="tab" data-bs-target="#newsletter-records-panel" type="button" role="tab" aria-controls="newsletter-records-panel" aria-selected="false">{{ t('Newsletter records') }}</button>
         </li>
         <li class="nav-item" role="presentation">
             <button class="nav-link" id="templates-tab" data-bs-toggle="tab" data-bs-target="#templates-panel" type="button" role="tab" aria-controls="templates-panel" aria-selected="false">{{ t('Email Templates') }}</button>
-        </li>
-        <li class="nav-item" role="presentation">
-            <button class="nav-link" id="source-list-tab" data-bs-toggle="tab" data-bs-target="#source-list-panel" type="button" role="tab" aria-controls="source-list-panel" aria-selected="false">{{ t('Source List') }}</button>
         </li>
         {% if maintenance_alerts_enabled %}
         <li class="nav-item" role="presentation">
@@ -131,44 +131,12 @@
         <div id="reports-empty" class="text-center text-muted py-4 d-none">{{ t('No subscriptions found.') }}</div>
         </div>
 
-        <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
-            <div>
-                <h2 class="h5 mb-1">{{ t('Newsletter records') }}</h2>
-                <p class="small text-muted mb-1">{{ t('Reset displayed counts and latest emails. Email delivery continues normally.') }}</p>
-                <p class="small text-muted mb-0" id="newsletter-records-schedule"></p>
-            </div>
-            <button class="btn btn-outline-secondary btn-sm" id="reset-all-newsletter-records" type="button" disabled>
-                <i class="bi bi-arrow-counterclockwise me-1" aria-hidden="true"></i>{{ t('Reset all records') }}
-            </button>
-        </div>
-        <div class="card shadow-sm border-0 overflow-hidden mb-4">
-        <div class="table-responsive">
-            <table class="table table-sm table-hover align-middle mb-0">
-                <thead class="table-dark">
-                    <tr>
-                        <th>{{ t('Subscriber') }}</th>
-                        <th>{{ t('Enabled') }}</th>
-                        <th>{{ t('Delivery cursor') }}</th>
-                        <th>{{ t('Records since') }}</th>
-                        <th>{{ t('Delivered') }}</th>
-                        <th>{{ t('Latest email') }}</th>
-                        <th class="text-end">{{ t('Action') }}</th>
-                    </tr>
-                </thead>
-                <tbody id="newsletter-rows"></tbody>
-            </table>
-        </div>
-        <div id="newsletters-empty" class="text-center text-muted py-4 d-none">{{ t('No newsletter profiles found.') }}</div>
-        </div>
-    </section>
-
-    <section class="tab-pane fade" id="source-list-panel" role="tabpanel" aria-labelledby="source-list-tab">
         <div class="mb-4">
             <h2 class="h5 mb-1">{{ t('Source URLs') }}</h2>
             <p class="text-muted mb-0">{{ t('Distinct source links found in active vulnerability collections.') }}</p>
         </div>
         <div id="source-list-loading" class="text-center text-muted py-5 d-none">{{ t('Loading source URLs...') }}</div>
-        <div class="card shadow-sm border-0 overflow-hidden">
+        <div class="card shadow-sm border-0 overflow-hidden mb-4">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead class="table-dark">
@@ -178,6 +146,189 @@
                 </table>
             </div>
             <div id="source-list-empty" class="text-center text-muted py-5 d-none">{{ t('No source URLs found.') }}</div>
+        </div>
+
+    </section>
+
+    <section class="tab-pane fade" id="newsletter-records-panel" role="tabpanel" aria-labelledby="newsletter-records-tab">
+        <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
+            <div>
+                <h2 class="h4 mb-1">{{ t('Newsletter delivery history') }}</h2>
+                <p class="small text-muted mb-0">{{ t('Successful newsletter sends to each primary recipient, newest first.') }}</p>
+                <p class="small text-muted mb-0">{{ t('Article previews use current content and template, not a saved copy of the sent email.') }}</p>
+            </div>
+            <div class="btn-group btn-group-sm" role="group" aria-label="{{ t('Quick date range') }}">
+                <button class="btn btn-outline-secondary active" type="button" data-delivery-range="all">{{ t('All time') }}</button>
+                <button class="btn btn-outline-secondary" type="button" data-delivery-range="7">{{ t('7 days') }}</button>
+                <button class="btn btn-outline-secondary" type="button" data-delivery-range="30">{{ t('30 days') }}</button>
+            </div>
+        </div>
+
+        <div class="row g-3 mb-3">
+            <div class="col-12 col-md-4">
+                <div class="card shadow-sm border-0 h-100"><div class="card-body">
+                    <div class="small text-muted">{{ t('Matching emails') }}</div>
+                    <div class="h4 mb-0" id="delivery-total">—</div>
+                </div></div>
+            </div>
+            <div class="col-12 col-md-4">
+                <div class="card shadow-sm border-0 h-100"><div class="card-body">
+                    <div class="small text-muted">{{ t('Recipients on this page') }}</div>
+                    <div class="h4 mb-0" id="delivery-recipients">—</div>
+                </div></div>
+            </div>
+            <div class="col-12 col-md-4">
+                <div class="card shadow-sm border-0 h-100"><div class="card-body">
+                    <div class="small text-muted">{{ t('Latest matching send (HKT)') }}</div>
+                    <div class="fw-semibold" id="delivery-latest">—</div>
+                </div></div>
+            </div>
+        </div>
+
+        <div class="card shadow-sm border-0 mb-3" id="source-scrape-count-panel">
+            <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-start gap-2">
+                <div>
+                    <h3 class="h6 mb-1">{{ t('Today’s scraped records by source') }}</h3>
+                    <p class="small text-muted mb-0">{{ t('Counts are based on records observed today in Hong Kong time.') }}</p>
+                </div>
+                <div class="small text-muted" id="source-scrape-updated" aria-live="polite"></div>
+            </div>
+            <div class="card-body">
+                <div class="row g-3">
+                    <div class="col-12 col-lg-4">
+                        <div class="form-label small fw-semibold">{{ t('Choose a source') }}</div>
+                        <div id="source-scrape-list" class="operations-scrape-source-list" role="radiogroup" aria-label="{{ t('Scraping sources') }}">
+                            <div class="small text-muted p-2">{{ t('Loading today’s source counts...') }}</div>
+                        </div>
+                    </div>
+                    <div class="col-12 col-lg-8">
+                        <div id="source-scrape-loading" class="text-muted small mb-2 d-none" role="status">
+                            <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>{{ t('Loading today’s source counts...') }}
+                        </div>
+                        <div id="source-scrape-error" class="alert alert-danger d-none" role="alert"></div>
+                        <div class="operations-scrape-count-result d-flex flex-wrap align-items-center gap-4" aria-live="polite">
+                            <div>
+                                <div class="small text-muted">{{ t('Records observed today (HKT)') }}</div>
+                                <div class="display-4 fw-semibold" id="source-scrape-count">—</div>
+                            </div>
+                            <div>
+                                <div class="fw-semibold" id="source-scrape-selected-label">{{ t('Choose a source to see its count.') }}</div>
+                                <div class="small text-muted" id="source-scrape-date"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card shadow-sm border-0 mb-3">
+            <div class="card-body">
+                <div class="row g-2 align-items-end">
+                    <div class="col-12 col-xl-4">
+                        <label class="form-label small fw-semibold" for="delivery-search">{{ t('Search account, email, or subject') }}</label>
+                        <input class="form-control form-control-sm" id="delivery-search" type="search" maxlength="200" placeholder="{{ t('Search deliveries...') }}">
+                    </div>
+                    <div class="col-6 col-md-3 col-xl-2">
+                        <label class="form-label small fw-semibold" for="delivery-from">{{ t('From (HKT)') }}</label>
+                        <input class="form-control form-control-sm" id="delivery-from" type="date">
+                    </div>
+                    <div class="col-6 col-md-3 col-xl-2">
+                        <label class="form-label small fw-semibold" for="delivery-to">{{ t('To (HKT)') }}</label>
+                        <input class="form-control form-control-sm" id="delivery-to" type="date">
+                    </div>
+                    <div class="col-6 col-md-3 col-xl-2">
+                        <label class="form-label small fw-semibold" for="delivery-source">{{ t('Source') }}</label>
+                        <select class="form-select form-select-sm" id="delivery-source">
+                            <option value="">{{ t('All sources') }}</option>
+                        </select>
+                    </div>
+                    <div class="col-6 col-md-3 col-xl-2">
+                        <label class="form-label small fw-semibold" for="delivery-change">{{ t('Email change') }}</label>
+                        <select class="form-select form-select-sm" id="delivery-change">
+                            <option value="">{{ t('New and updates') }}</option>
+                            <option value="new">{{ t('New email') }}</option>
+                            <option value="update">{{ t('Updated email') }}</option>
+                        </select>
+                    </div>
+                    <div class="col-12 d-flex justify-content-end">
+                        <button class="btn btn-outline-secondary btn-sm" id="delivery-clear-filters" type="button">
+                            <i class="bi bi-x-circle me-1" aria-hidden="true"></i>{{ t('Clear filters') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="delivery-history-loading" class="text-center text-muted py-5 d-none" role="status">
+            <div class="spinner-border spinner-border-sm me-2" aria-hidden="true"></div>{{ t('Loading newsletter deliveries...') }}
+        </div>
+        <div class="card shadow-sm border-0 overflow-hidden mb-3">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0 operations-delivery-table">
+                    <thead class="table-dark">
+                        <tr>
+                            <th>{{ t('Sent (HKT)') }}</th>
+                            <th>{{ t('Account') }}</th>
+                            <th>{{ t('Recipient') }}</th>
+                            <th>{{ t('Email subject / story') }}</th>
+                            <th>{{ t('Source') }}</th>
+                            <th>{{ t('Type') }}</th>
+                            <th class="text-end">{{ t('Detail') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="delivery-rows"></tbody>
+                </table>
+            </div>
+            <div id="delivery-empty" class="text-center text-muted py-5 d-none">{{ t('No matching newsletter deliveries.') }}</div>
+            <div id="delivery-history-error" class="alert alert-danger m-3 d-none" role="alert"></div>
+        </div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
+            <div class="small text-muted" id="delivery-page-summary"></div>
+            <div class="btn-group btn-group-sm" role="group" aria-label="{{ t('Delivery history pages') }}">
+                <button class="btn btn-outline-secondary" id="delivery-prev" type="button">{{ t('Previous') }}</button>
+                <button class="btn btn-outline-secondary" id="delivery-next" type="button">{{ t('Next') }}</button>
+            </div>
+        </div>
+
+        <div class="accordion mb-4" id="newsletter-account-summary">
+            <div class="accordion-item border-0 shadow-sm">
+                <h2 class="accordion-header">
+                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#newsletter-account-summary-body" aria-expanded="false" aria-controls="newsletter-account-summary-body">
+                        {{ t('Newsletter accounts and reset controls') }}
+                    </button>
+                </h2>
+                <div id="newsletter-account-summary-body" class="accordion-collapse collapse" data-bs-parent="#newsletter-account-summary">
+                    <div class="accordion-body p-0">
+                        <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 p-3">
+                            <div>
+                                <h3 class="h6 mb-1">{{ t('Newsletter records') }}</h3>
+                                <p class="small text-muted mb-1">{{ t('Resets only change these summary counts and latest emails; send history above stays available.') }}</p>
+                                <p class="small text-muted mb-0" id="newsletter-records-schedule"></p>
+                            </div>
+                            <button class="btn btn-outline-secondary btn-sm" id="reset-all-newsletter-records" type="button" disabled>
+                                <i class="bi bi-arrow-counterclockwise me-1" aria-hidden="true"></i>{{ t('Reset all records') }}
+                            </button>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="table table-sm table-hover align-middle mb-0">
+                                <thead class="table-dark">
+                                    <tr>
+                                        <th>{{ t('Subscriber') }}</th>
+                                        <th>{{ t('Enabled') }}</th>
+                                        <th>{{ t('Delivery cursor') }}</th>
+                                        <th>{{ t('Records since') }}</th>
+                                        <th>{{ t('Delivered') }}</th>
+                                        <th>{{ t('Latest email') }}</th>
+                                        <th class="text-end">{{ t('Action') }}</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="newsletter-rows"></tbody>
+                            </table>
+                        </div>
+                        <div id="newsletters-empty" class="text-center text-muted py-4 d-none">{{ t('No newsletter profiles found.') }}</div>
+                    </div>
+                </div>
+            </div>
         </div>
     </section>
 
@@ -318,7 +469,9 @@
     'editorPreviewUrl': url_for('operations.preview_newsletter_editor'),
     'sourceListUrl': url_for('operations.get_source_list'),
     'resetNewsletterRecordsUrl': url_for('operations.reset_newsletter_records'),
+    'deliveriesUrl': url_for('operations.get_newsletter_deliveries'),
+    'sourceScrapeCountsUrl': url_for('operations.get_news_scrape_counts'),
 } | tojson }}</script>
 <script src="{{ url_for('static', filename='js/reviews/email-preview.js', v='20260921-2') }}"></script>
-<script src="{{ url_for('static', filename='js/operations/index.js', v='20261204-maintenance-alerts') }}"></script>
+<script src="{{ url_for('static', filename='js/operations/index.js') ~ '?v=20261210-health-source-list' }}"></script>
 {% endblock %}

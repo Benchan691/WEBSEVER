@@ -998,7 +998,10 @@ pub(crate) fn normalize_with_email_settings(
                     .collect();
                 extras.insert("overview_blocks".into(), json!(blocks));
                 extras.insert("article_excerpt".into(), json!(excerpt));
-                extras.insert("publisher".into(), json!(crate::source_categories::display_name(source)));
+                extras.insert(
+                    "publisher".into(),
+                    json!(crate::source_categories::display_name(source)),
+                );
             }
         }
         "huawei_sa" => {

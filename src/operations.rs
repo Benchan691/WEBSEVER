@@ -3,10 +3,15 @@ use axum::{
     http::{Method, StatusCode},
     response::Response,
 };
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use futures::TryStreamExt;
-use mongodb::bson::{self, Bson, doc};
+use mongodb::{
+    IndexModel,
+    bson::{self, Bson, Document, doc},
+    options::IndexOptions,
+};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 mod failover;
 mod maintenance_alerts;
@@ -161,6 +166,476 @@ fn record_reset_scope(input: &Value) -> Result<bson::Document, &'static str> {
             .ok_or("Invalid subscription ID."),
         _ => Err("Choose one subscription or all newsletter records."),
     }
+}
+
+const NEWSLETTER_DELIVERY_PAGE_SIZE: u64 = 50;
+const NEWSLETTER_DELIVERY_MAX_PAGE_SIZE: u64 = 100;
+const NEWSLETTER_DELIVERY_MAX_PAGE: u64 = 1_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NewsletterDeliveryQuery {
+    search: String,
+    from: Option<DateTime<Utc>>,
+    to_exclusive: Option<DateTime<Utc>>,
+    source: String,
+    is_update: Option<bool>,
+    page: u64,
+    page_size: u64,
+}
+
+fn query_value<'a>(ctx: &'a ReqCtx, key: &str) -> Option<&'a str> {
+    ctx.query
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn hkt_date_boundary(value: &str, next_day: bool) -> Result<DateTime<Utc>, &'static str> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| "Dates must use YYYY-MM-DD in Hong Kong time.")?;
+    let date = if next_day {
+        date.succ_opt()
+            .ok_or("The selected date is outside the supported range.")?
+    } else {
+        date
+    };
+    let local_midnight = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or("The selected date is invalid.")?;
+    let hong_kong =
+        chrono::FixedOffset::east_opt(8 * 3600).ok_or("Hong Kong time zone is unavailable.")?;
+    hong_kong
+        .from_local_datetime(&local_midnight)
+        .single()
+        .map(|value| value.with_timezone(&Utc))
+        .ok_or("The selected date is invalid.")
+}
+
+fn hkt_today_bounds(now: DateTime<Utc>) -> (NaiveDate, DateTime<Utc>, DateTime<Utc>) {
+    let hong_kong = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = now.with_timezone(&hong_kong).date_naive();
+    let next_day = today.succ_opt().unwrap();
+    let start = hong_kong
+        .from_local_datetime(&today.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .unwrap()
+        .with_timezone(&Utc);
+    let end = hong_kong
+        .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .unwrap()
+        .with_timezone(&Utc);
+    (today, start, end)
+}
+
+fn parse_newsletter_delivery_query(ctx: &ReqCtx) -> Result<NewsletterDeliveryQuery, &'static str> {
+    let search = query_value(ctx, "q").unwrap_or("").trim();
+    if search.chars().count() > 200 {
+        return Err("Search text must be 200 characters or fewer.");
+    }
+    let source = query_value(ctx, "source").unwrap_or("").trim();
+    if source.chars().count() > 100 {
+        return Err("Source must be 100 characters or fewer.");
+    }
+
+    let from = query_value(ctx, "from")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| hkt_date_boundary(value.trim(), false))
+        .transpose()?;
+    let to_exclusive = query_value(ctx, "to")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| hkt_date_boundary(value.trim(), true))
+        .transpose()?;
+    if from.zip(to_exclusive).is_some_and(|(from, to)| from >= to) {
+        return Err("The start date must not be after the end date.");
+    }
+
+    let is_update = match query_value(ctx, "change")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "all" => None,
+        "new" => Some(false),
+        "update" => Some(true),
+        _ => return Err("Change must be new or update."),
+    };
+    let page = match query_value(ctx, "page").filter(|value| !value.trim().is_empty()) {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| "Page must be a positive integer.")?,
+        None => 1,
+    };
+    if page == 0 || page > NEWSLETTER_DELIVERY_MAX_PAGE {
+        return Err("Page must be between 1 and 1000000.");
+    }
+    let page_size = match query_value(ctx, "page_size").filter(|value| !value.trim().is_empty()) {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| "Page size must be a positive integer.")?,
+        None => NEWSLETTER_DELIVERY_PAGE_SIZE,
+    };
+    if page_size == 0 {
+        return Err("Page size must be greater than zero.");
+    }
+
+    Ok(NewsletterDeliveryQuery {
+        search: search.to_owned(),
+        from,
+        to_exclusive,
+        source: source.to_ascii_lowercase(),
+        is_update,
+        page,
+        page_size: page_size.min(NEWSLETTER_DELIVERY_MAX_PAGE_SIZE),
+    })
+}
+
+fn newsletter_delivery_match(query: &NewsletterDeliveryQuery) -> Document {
+    let mut clauses = Vec::new();
+    let mut sent_at = Document::new();
+    if let Some(from) = query.from {
+        sent_at.insert("$gte", bson::DateTime::from_millis(from.timestamp_millis()));
+    }
+    if let Some(to) = query.to_exclusive {
+        sent_at.insert("$lt", bson::DateTime::from_millis(to.timestamp_millis()));
+    }
+    if !sent_at.is_empty() {
+        clauses.push(doc! {"sent_at": sent_at});
+    }
+    if !query.source.is_empty() {
+        clauses.push(doc! {
+            "$or": [
+                {"source_provider": &query.source},
+                {"source_collection": &query.source},
+            ]
+        });
+    }
+    if let Some(is_update) = query.is_update {
+        if is_update {
+            clauses.push(doc! {"is_update": true});
+        } else {
+            clauses.push(doc! {
+                "$or": [
+                    {"is_update": false},
+                    {"is_update": {"$exists": false}},
+                ]
+            });
+        }
+    }
+    match clauses.len() {
+        0 => doc! {},
+        1 => clauses.pop().unwrap(),
+        _ => doc! {
+            "$and": Bson::Array(clauses.into_iter().map(Bson::Document).collect())
+        },
+    }
+}
+
+fn newsletter_delivery_pipeline(query: &NewsletterDeliveryQuery) -> Vec<Document> {
+    let mut pipeline = vec![
+        doc! {"$match": newsletter_delivery_match(query)},
+        doc! {"$sort": {"sent_at": -1, "_id": -1}},
+        doc! {
+            "$lookup": {
+                "from": "sub_account",
+                "let": {
+                    "subscription_id": {
+                        "$convert": {
+                            "input": "$subscription_id",
+                            "to": "objectId",
+                            "onError": Bson::Null,
+                            "onNull": Bson::Null,
+                        }
+                    }
+                },
+                "pipeline": [
+                    {"$match": {"$expr": {"$eq": ["$_id", "$$subscription_id"]}}},
+                    {"$project": {"username": 1, "organization": 1, "team": 1}},
+                ],
+                "as": "_account",
+            }
+        },
+        doc! {
+            "$unwind": {
+                "path": "$_account",
+                "preserveNullAndEmptyArrays": true,
+            }
+        },
+    ];
+
+    if !query.search.is_empty() {
+        let pattern = regex::escape(&query.search);
+        let conditions = [
+            doc! {"email": {"$regex": &pattern, "$options": "i"}},
+            doc! {"title": {"$regex": &pattern, "$options": "i"}},
+            doc! {"subject": {"$regex": &pattern, "$options": "i"}},
+            doc! {"_account.username": {"$regex": &pattern, "$options": "i"}},
+            doc! {"_account.organization": {"$regex": &pattern, "$options": "i"}},
+            doc! {"_account.team": {"$regex": &pattern, "$options": "i"}},
+        ]
+        .into_iter()
+        .map(Bson::Document)
+        .collect();
+        pipeline.push(doc! {
+            "$match": {"$or": Bson::Array(conditions)}
+        });
+    }
+
+    let skip = query
+        .page
+        .saturating_sub(1)
+        .saturating_mul(query.page_size)
+        .min(i64::MAX as u64) as i64;
+    pipeline.push(doc! {
+        "$facet": {
+            "data": [
+                {"$skip": skip},
+                {"$limit": query.page_size as i64},
+                {"$project": {
+                    "_id": 1,
+                    "subscription_id": 1,
+                    "email": 1,
+                    "sent_at": 1,
+                    "source_provider": 1,
+                    "source_collection": 1,
+                    "selection_id": 1,
+                    "title": 1,
+                    "subject": 1,
+                    "is_update": 1,
+                    "account": {"$ifNull": ["$_account", "$account"]},
+                }},
+            ],
+            "summary": [
+                {"$group": {
+                    "_id": Bson::Null,
+                    "total": {"$sum": 1},
+                    "latest_sent_at": {"$max": "$sent_at"},
+                }},
+            ],
+        }
+    });
+    pipeline
+}
+
+fn newsletter_delivery_total(summary: Option<&Document>) -> u64 {
+    summary
+        .and_then(|summary| summary.get_i64("total").ok())
+        .and_then(|total| u64::try_from(total).ok())
+        .or_else(|| {
+            summary
+                .and_then(|summary| summary.get_i32("total").ok())
+                .and_then(|total| u64::try_from(total).ok())
+        })
+        .unwrap_or(0)
+}
+
+fn delivery_bson_string(document: &Document, key: &str) -> String {
+    match document.get(key) {
+        Some(Bson::String(value)) => value.clone(),
+        Some(Bson::ObjectId(value)) => value.to_hex(),
+        _ => String::new(),
+    }
+}
+
+async fn newsletter_delivery_history(
+    state: &AppState,
+    query: &NewsletterDeliveryQuery,
+) -> Result<Value, mongodb::error::Error> {
+    let mut cursor = db::collection(&state.web, "newsletter_deliveries")
+        .aggregate(newsletter_delivery_pipeline(query))
+        .await?;
+    let facet = cursor.try_next().await?.unwrap_or_default();
+    let summary = facet
+        .get_array("summary")
+        .ok()
+        .and_then(|rows| rows.first())
+        .and_then(Bson::as_document);
+    let total = newsletter_delivery_total(summary);
+    let latest_sent_at = summary
+        .and_then(|summary| summary.get_datetime("latest_sent_at").ok())
+        .map(|value| db::bson_json(&doc! {"sent_at": value})["sent_at"].clone())
+        .unwrap_or(Value::Null);
+    let mut rows = Vec::new();
+    for value in facet.get_array("data").cloned().unwrap_or_default() {
+        let Bson::Document(delivery) = value else {
+            continue;
+        };
+        let delivery_json = db::bson_json(&delivery);
+        let source = {
+            let provider = db::string(&delivery, "source_provider");
+            if provider.is_empty() {
+                db::string(&delivery, "source_collection")
+            } else {
+                provider
+            }
+        };
+        let selection_id = db::string(&delivery, "selection_id");
+        let title = db::string(&delivery, "title");
+        let subject = {
+            let value = db::string(&delivery, "subject");
+            if value.is_empty() {
+                title.clone()
+            } else {
+                value
+            }
+        };
+        let account = delivery
+            .get_document("account")
+            .ok()
+            .cloned()
+            .unwrap_or_default();
+        let username = db::string(&account, "username");
+        let organization = account
+            .get_str("organization")
+            .or_else(|_| account.get_str("team"))
+            .unwrap_or("");
+        let source_label = crate::source_categories::display_name(&source);
+        let mut row = json!({
+            "subscription_id": delivery_bson_string(&delivery, "subscription_id"),
+            "account": if username.is_empty() { organization } else { username.as_str() },
+            "organization": organization,
+            "recipient": db::string(&delivery, "email"),
+            "sent_at": delivery_json.get("sent_at").cloned().unwrap_or(Value::Null),
+            "source": source.clone(),
+            "source_label": source_label,
+            "selection_id": selection_id.clone(),
+            "title": title,
+            "subject": subject,
+            "is_update": delivery.get_bool("is_update").unwrap_or(false),
+        });
+        if !source.is_empty() && !selection_id.is_empty() {
+            row["preview_url"] = json!(reviews::preview_url(&source, &selection_id));
+        }
+        rows.push(row);
+    }
+    let sources = crate::subscriptions::source_providers(state)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|source| {
+            json!({
+                "id": source.clone(),
+                "label": crate::source_categories::display_name(&source),
+            })
+        })
+        .collect::<Vec<_>>();
+    let has_next = query.page.saturating_mul(query.page_size) < total;
+    Ok(json!({
+        "data": rows,
+        "pagination": {
+            "page": query.page,
+            "page_size": query.page_size,
+            "total": total,
+            "has_previous": query.page > 1,
+            "has_next": has_next,
+        },
+        "summary": {
+            "total": total,
+            "latest_sent_at": latest_sent_at,
+        },
+        "sources": sources,
+    }))
+}
+
+fn source_scrape_count_rows(providers: Vec<String>, counts: &HashMap<String, u64>) -> Vec<Value> {
+    providers
+        .into_iter()
+        .map(|provider| {
+            json!({
+                "id": provider,
+                "label": crate::source_categories::display_name(&provider),
+                "count": counts.get(&provider).copied().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+async fn source_scrape_counts_today(state: &AppState) -> Result<Value, String> {
+    let providers = crate::subscriptions::source_providers(state).await?;
+    let now = Utc::now();
+    let (today, start, end) = hkt_today_bounds(now);
+    let collection = db::collection(&state.vuln, &state.cfg.vulnerabilities_collection);
+    let mut cursor = collection
+        .aggregate([
+            doc! {
+                "$match": {
+                    "observed_at": {
+                        "$gte": bson::DateTime::from_millis(start.timestamp_millis()),
+                        "$lt": bson::DateTime::from_millis(end.timestamp_millis()),
+                    },
+                    "source.provider": {"$type": "string", "$ne": ""},
+                }
+            },
+            doc! {
+                "$group": {
+                    "_id": "$source.provider",
+                    "count": {"$sum": 1},
+                }
+            },
+        ])
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Unable to count today's scraped records by source");
+            "Unable to load today's source counts.".to_owned()
+        })?;
+    let mut counts = HashMap::new();
+    while let Some(row) = cursor.try_next().await.map_err(|error| {
+        tracing::error!(%error, "Unable to read today's scraped record counts");
+        "Unable to load today's source counts.".to_owned()
+    })? {
+        let provider = db::string(&row, "_id");
+        let count = row
+            .get_i64("count")
+            .ok()
+            .and_then(|value| u64::try_from(value).ok())
+            .or_else(|| {
+                row.get_i32("count")
+                    .ok()
+                    .and_then(|value| u64::try_from(value).ok())
+            })
+            .unwrap_or(0);
+        if !provider.is_empty() {
+            counts.insert(provider, count);
+        }
+    }
+    Ok(json!({
+        "date_hkt": today.format("%Y-%m-%d").to_string(),
+        "refreshed_at": now.to_rfc3339(),
+        "sources": source_scrape_count_rows(providers, &counts),
+    }))
+}
+
+pub async fn ensure_delivery_indexes(state: &AppState) -> Result<(), mongodb::error::Error> {
+    let collection = db::collection(&state.web, "newsletter_deliveries");
+    for (keys, name) in [
+        (
+            doc! {"sent_at": -1, "_id": -1},
+            "newsletter_delivery_sent_at",
+        ),
+        (
+            doc! {"email": 1, "sent_at": -1, "_id": -1},
+            "newsletter_delivery_email_sent_at",
+        ),
+        (
+            doc! {"source_provider": 1, "sent_at": -1, "_id": -1},
+            "newsletter_delivery_provider_sent_at",
+        ),
+        (
+            doc! {"source_collection": 1, "sent_at": -1, "_id": -1},
+            "newsletter_delivery_collection_sent_at",
+        ),
+    ] {
+        collection
+            .create_index(
+                IndexModel::builder()
+                    .keys(keys)
+                    .options(IndexOptions::builder().name(Some(name.to_owned())).build())
+                    .build(),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 async fn latest(state: &AppState) -> Vec<Value> {
@@ -342,6 +817,34 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 "maintenance_alerts_enabled": maintenance_alerts::enabled(state),
             }),
         ));
+    }
+    if ctx.path == "/api/operations/newsletter-deliveries" && ctx.method == Method::GET {
+        let query = match parse_newsletter_delivery_query(ctx) {
+            Ok(query) => query,
+            Err(error) => return Some(view::error(StatusCode::BAD_REQUEST, error)),
+        };
+        return Some(match newsletter_delivery_history(state, &query).await {
+            Ok(data) => view::json_response(StatusCode::OK, data),
+            Err(error) => {
+                tracing::error!(%error, "Unable to load newsletter delivery history");
+                view::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to load newsletter delivery history.",
+                )
+            }
+        });
+    }
+    if ctx.path == "/api/operations/news-scrape-counts" && ctx.method == Method::GET {
+        return Some(match source_scrape_counts_today(state).await {
+            Ok(data) => view::json_response(StatusCode::OK, data),
+            Err(error) => {
+                tracing::error!(%error, "Unable to load today's source scrape counts");
+                view::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to load today's source counts.",
+                )
+            }
+        });
     }
     if ctx.path == "/api/operations/health" && ctx.method == Method::GET {
         return Some(view::json_response(
@@ -574,6 +1077,76 @@ mod tests {
         DateTime::parse_from_rfc3339(value)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    fn delivery_context(query: &[(&str, &str)]) -> ReqCtx {
+        use axum::http::HeaderMap;
+        use std::collections::HashMap;
+        ReqCtx {
+            method: Method::GET,
+            path: "/api/operations/newsletter-deliveries".into(),
+            query: query
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            json: Value::Null,
+            form: HashMap::new(),
+            user: None,
+        }
+    }
+
+    #[test]
+    fn newsletter_delivery_dates_are_inclusive_hong_kong_days() {
+        let context = delivery_context(&[
+            ("from", "2026-06-01"),
+            ("to", "2026-06-01"),
+            ("page", "2"),
+            ("page_size", "500"),
+        ]);
+        let query = parse_newsletter_delivery_query(&context).unwrap();
+        assert_eq!(query.from, Some(utc("2026-05-31T16:00:00Z")));
+        assert_eq!(query.to_exclusive, Some(utc("2026-06-01T16:00:00Z")));
+        assert_eq!(query.page, 2);
+        assert_eq!(query.page_size, NEWSLETTER_DELIVERY_MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn scraped_record_counts_use_hong_kong_calendar_day_boundaries() {
+        let (today, start, end) = hkt_today_bounds(utc("2026-06-01T15:59:59.999Z"));
+        assert_eq!(today.to_string(), "2026-06-01");
+        assert_eq!(start, utc("2026-05-31T16:00:00Z"));
+        assert_eq!(end, utc("2026-06-01T16:00:00Z"));
+
+        let (next_day, next_start, _) = hkt_today_bounds(utc("2026-06-01T16:00:00Z"));
+        assert_eq!(next_day.to_string(), "2026-06-02");
+        assert_eq!(next_start, end);
+    }
+
+    #[test]
+    fn scraped_record_counts_include_zero_count_catalog_sources() {
+        let providers = vec!["cve".to_owned(), "hkcert".to_owned()];
+        let counts = HashMap::from([("cve".to_owned(), 7)]);
+        let rows = source_scrape_count_rows(providers, &counts);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "cve");
+        assert_eq!(rows[0]["count"], 7);
+        assert_eq!(rows[1]["id"], "hkcert");
+        assert_eq!(rows[1]["count"], 0);
+    }
+
+    #[test]
+    fn newsletter_delivery_query_rejects_invalid_dates_and_page_values() {
+        for query in [
+            delivery_context(&[("from", "2026-02-30")]),
+            delivery_context(&[("from", "2026-06-02"), ("to", "2026-06-01")]),
+            delivery_context(&[("page", "0")]),
+            delivery_context(&[("page_size", "not-a-number")]),
+            delivery_context(&[("change", "failed")]),
+        ] {
+            assert!(parse_newsletter_delivery_query(&query).is_err());
+        }
     }
 
     #[test]

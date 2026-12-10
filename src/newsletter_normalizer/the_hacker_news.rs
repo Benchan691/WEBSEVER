@@ -67,17 +67,35 @@ fn normalized_news_uses_hkcert_sections_and_keeps_the_publisher() {
         assert!(html.contains(publisher));
         let mut previous = 0;
         for section in [
-            "Overview:", "<table>", "Severity:", "Impacts:", "Affected system:", "CVEs:",
-            "Recommendations:", "References:", "Related Links:",
+            "Overview:",
+            "<table>",
+            "Severity:",
+            "Impacts:",
+            "Affected system:",
+            "CVEs:",
+            "Recommendations:",
+            "References:",
+            "Related Links:",
         ] {
             let index = html.find(section).unwrap();
             assert!(index > previous);
             previous = index;
         }
-        for value in ["Critical", "Example Gateway 1.0", "CVE-2026-12345", "Install the vendor update."] {
+        for value in [
+            "Critical",
+            "Example Gateway 1.0",
+            "CVE-2026-12345",
+            "Install the vendor update.",
+        ] {
             assert!(html.contains(value));
         }
-        assert_eq!(newsletter["references"], json!(["https://example.test/article", "https://example.test/update"]));
+        assert_eq!(
+            newsletter["references"],
+            json!([
+                "https://example.test/article",
+                "https://example.test/update"
+            ])
+        );
         assert!(!html.contains("Original article text."));
     }
 }
@@ -108,7 +126,9 @@ fn bleepingcomputer_uses_the_saved_source_field_order() {
     assert!(html.contains("Sample footer"));
     assert!(html.contains("CVEs:"));
     assert_eq!(
-        html.replace("&#x2f;", "/").matches(&format!("href=\"{article}\"")).count(),
+        html.replace("&#x2f;", "/")
+            .matches(&format!("href=\"{article}\""))
+            .count(),
         1
     );
     assert!(html.find("Declared product").unwrap() < html.find("The RSS summary").unwrap());

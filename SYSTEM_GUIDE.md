@@ -15,7 +15,7 @@
 |---|---|---|
 | **Subscriptions** | 設定收件人、Newsletter 新公告通知、報告條件及排程 | 所有已登入使用者；管理員可管理全部訂閱 |
 | **Vulnerability Reviews** | 依產品清單和嚴重程度搜尋公告、預覽電郵、選取漏洞 | 本機管理員 |
-| **Reports** | 由已選漏洞或匯出資料建立 HTML 報告，檢視工作及翻譯結果 | 本機管理員 |
+| **Reports** | 查看報告進度、歷史和翻譯結果，或上傳匯出的 JSON 產生固定範本報告 | 本機管理員 |
 | **Operations** | 查看排程及電郵狀態、調整 Newsletter 範本、查看來源網址 | 本機管理員 |
 | **Settings** | 查看帳戶資料；本機帳戶可更改電郵和密碼 | 所有已登入使用者 |
 
@@ -79,7 +79,8 @@ Newsletter feed 會將符合篩選條件的新公告寄到 To、CC 和 BCC 收�
 3. 選擇需要的嚴重程度：**Critical**、**High**、**Medium**、**Low**。全部不選代表包括所有已知嚴重程度。
 4. 如需包括沒有嚴重程度資料的公告，勾選 **Include unknown severity**。
 5. 如需只接收與公司產品有關的公告，匯入產品清單 CSV。
-6. 檢查清單及收件人，按 **Save** 儲存。
+6. 如需接收已寄送公告的後續修訂，開啟 **Send updated news**。此選項預設關閉。
+7. 檢查清單及收件人，按 **Save** 儲存。
 
 產品清單 CSV 必須使用以下四個欄位名稱：
 
@@ -107,6 +108,10 @@ Microsoft,Windows Server,Microsoft Corporation,Windows Server 2019|Windows Serve
 
 **新公告規則：** 首次啟用 Newsletter 或更改來源、嚴重程度、產品篩選條件後，系統從當時開始追蹤，只寄送之後符合條件的新公告，不會補寄舊公告。
 
+開啟 **Send updated news** 後，系統會將之後觀測到的修訂寄給透過同一訂閱收到原公告的 To 收件人。修訂郵件主旨帶有 `[Updated]`，每次成功寄送均計入每月統計。關閉時，NVD 和 CVE 的歷史公告即使首次匯入，仍會依來源的修訂標記及時間辨識並略過。
+
+在每筆訂閱的 **Email Settings** 可分別設定郵件主旨、附加內容及頁尾。取消該欄的 **Use shared setting** 即可自訂，重新勾選則恢復沿用管理員的共用設定。自訂附加內容或頁尾時可留空以隱藏該區塊。按 **Preview email** 用所選來源的範例檢查草稿，再按 **Save** 套用到該訂閱之後寄送的 Newsletter。
+
 ### 設定 Report profile
 
 Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹配數量和部分 CVE 範例。
@@ -122,7 +127,7 @@ Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹
 | 報告模式 | 適合用途 | 注意事項 |
 |---|---|---|
 | **Fixed Template** | 使用固定格式整理已選資料，亦可處理平台匯出的 JSON | 內容取決於來源公告資料是否完整 |
-| **Enriched Weekly** | 為已選 CVE 補充廠商公告、影響和修補建議 | 只處理已選 CVE，不會自行發現新 CVE；需要外部搜尋及報告服務，處理時間可能較長 |
+| **Enriched Weekly** | 使用 MongoDB 的同一 CVE 公告補充影響和修補資料 | 使用 LLM 整理符合條件的公告，處理時間視資料量而定 |
 
 啟用產品清單後，預覽可能列出 confirmed、probable、possible 等匹配信心分類。這些分類是檢查線索，不保證每個可能匹配都確實受影響；請檢視範例後再儲存。
 
@@ -170,24 +175,22 @@ Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹
 ### 預覽及選取記錄
 
 - 按記錄旁的 **View** 查看排版後的 Newsletter 電郵預覽。
-- 勾選個別記錄加入選取清單；頁面頂部的數字會顯示已選數量。
+- 要匯出指定記錄，先按 **Select for JSON export**，再勾選記錄。已選數量會在匯出區顯示。
 - **Auto-select top** 可設定 1 至 500 筆，再按 **By importance** 自動選取目前篩選條件下較重要的記錄。此操作會取代目前的選取項目。
 - **Clear Selection** 會清空選取清單；**Clear** 會重設搜尋篩選條件。
-- 有選取記錄後，按 **Export JSON** 匯出，或按 **Generate HTML** 前往報告頁面。
+- 選取記錄後，按 **Export JSON** 匯出。
 
 ## 建立、檢視及翻譯報告（管理員）
 
 ### 手動建立報告
 
-1. 先在 **Vulnerability Reviews** 選取記錄，再按 **Generate HTML**；也可開啟 **Reports** 頁直接查看已有選取項目。
-2. 在 **Generation Mode** 選 **Fixed Template** 或 **Enriched Weekly**。
-3. 通常使用目前選取的 CVE。使用檔案時，選 **Fixed Template**，上傳從平台按 **Export JSON** 匯出的 JSON 陣列。
-4. Enriched Weekly 可填寫 **Enrichment search hint**，為已選 CVE 指定搜尋重點。提示最多 200 個字元，且不會自動尋找其他 CVE。
-5. 確認選取數量後按 **Generate HTML**。
+1. 在 **Vulnerability Reviews** 設定來源、關鍵字、日期或產品清單等條件。
+2. 在 **Generation Mode** 選 **Enriched Weekly** 或 **Fixed Template**。Enriched Weekly 可填寫 **Enrichment focus**，最多 200 個字元。
+3. 可按 **Apply Filter** 查看結果，再按旁邊的 **Generate Report**。系統使用目前表單的條件，納入所有分頁的匹配記錄，並前往 **Reports** 顯示進度。
 
-每份工作最多 500 筆記錄。JSON 檔案須為陣列，每筆記錄包含 `details` 物件，檔案大小上限為 20 MiB。Enriched Weekly 不接受 JSON 上傳，只使用已選取的 CVE 記錄。
+手動報告需要 1 至 500 筆記錄。零筆時請調整條件，超過 500 筆時請收窄範圍。Enriched Weekly 可引用同一 CVE 的歷史公告作佐證。
 
-**Reports** 頁建立的手動報告會產生 HTML，可在網站預覽或下載；這項操作本身不會寄送給訂閱收件人。若要定期產生並電郵報告，請在 Subscriptions 啟用 Report profile 排程。
+要使用匯出的 JSON，可在 **Reports** 上傳檔案並按 **Generate HTML** 產生 Fixed Template 報告。JSON 檔案須為陣列，每筆記錄包含 `details` 物件，檔案上限為 20 MiB。完成後可在網站預覽或下載 HTML。要定期產生並電郵報告，可在 **Subscriptions** 啟用 Report profile 排程。
 
 ### 查看報告歷史
 
@@ -201,20 +204,18 @@ Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹
 | **Failed** | 執行失敗；可按 **View log** 查看錯誤摘要 |
 | **Cancelled** | 已取消 |
 
-排隊或執行中的工作可取消；已結束的工作可刪除。Enriched Weekly 可能較慢，因為系統會逐筆處理 CVE 並查找外部資料。失敗時查看 **View log**，再聯絡管理員。
+排隊或執行中的工作可取消，已結束的工作可刪除。Enriched Weekly 會查詢 MongoDB 的相關公告，再由 LLM 整理。若失敗，可按 **View log** 查看原因。
 
 ### 翻譯報告
 
 已完成的 Reports 頁報告以英文產生。可從歷史記錄選擇翻譯成繁體中文或簡體中文。翻譯會新增另一筆歷史記錄，不會取代原報告，也不會自動寄出電郵。排程報告目前亦以英文寄送；如需中文版，請管理員在報告完成後另行翻譯。
 
-選擇 **Enriched Weekly** 時，管理員可能會看到 **Purge Search Cache** 和 **Purge Evidence Cache**。這些操作會清除已儲存的搜尋或證據結果；下次執行會重新查找資料，可能增加等待時間或外部服務用量。一般不需清除，請只在確定需要時使用。
-
 ```mermaid
 flowchart LR
-    Manual["手動整理"] --> Review["Vulnerability Reviews 選取 CVE"]
-    Review --> Generate["Reports 按 Generate HTML"]
+    Manual["手動整理"] --> Review["Vulnerability Reviews 設定篩選條件"]
+    Review --> Generate["按 Generate Report"]
     Generate --> Preview["預覽或下載 HTML"]
-    Profile["Subscriptions 啟用 Report profile 及排程"] --> Match["排程時尋找匹配 CVE"]
+    Profile["Subscriptions 啟用 Report profile 及排程"] --> Match["排程時尋找符合條件的公告"]
     Match --> Email["產生報告並電郵給訂閱收件人"]
 ```
 
@@ -234,7 +235,7 @@ Newsletter 區域會顯示遞送游標、已寄送數量、最近一次電郵及
 4. 在 **Available fields** 加入需要顯示的欄位，在 **Email order** 調整次序。
 5. 預覽確認後按 **Save template**。
 
-主旨可使用 `{{title}}` 插入公告標題，或使用 `{{collection}}` 插入來源名稱。儲存後產生的 Newsletter 會採用新範本。
+主旨可使用 `{{title}}` 插入公告標題，或使用 `{{collection}}` 插入來源名稱。NVD 有 CVE 編號時，`{{title}}` 會使用該編號。儲存後產生的 Newsletter 會採用新範本。
 
 ### Source List：檢視來源網址
 
@@ -278,7 +279,7 @@ Newsletter 區域會顯示遞送游標、已寄送數量、最近一次電郵及
 
 - **Source（來源）**：提供安全公告的機構或資料來源。
 - **Newsletter feed**：符合訂閱條件的新安全公告電郵。
-- **Report profile**：用來篩選 CVE 及設定定期報告的訂閱設定。
+- **Report profile**：用來篩選資安公告及設定定期報告的訂閱設定。
 - **Fixed Template**：使用固定版面產生報告。
-- **Enriched Weekly**：為已選 CVE 搜尋外部資料，再產生較完整的報告。
+- **Enriched Weekly**：以 MongoDB 同一 CVE 的公告作佐證，由 LLM 整理成報告。
 - **HKT**：香港時間（UTC+8）。

@@ -38,7 +38,7 @@
 | 排程報告 | 到達 cron 排程時間時，符合已啟用報告設定檔的記錄 | 建立報告工作；完成後寄送摘要郵件 |
 | 每月電子報統計 | 上一個香港時間日曆月份已成功寄送的電子報記錄 | 為每位 To 收件人寄送個人化數量及來源佔比 |
 
-管理員也可以手動產生及翻譯報告。透過 Reports 頁面建立報告並不會寄給訂閱者。
+管理員可用審閱篩選條件手動產生報告，並翻譯已完成的報告。排程報告會以電郵寄給訂閱者。
 
 ### 1.1 本系統已實作的功能
 
@@ -56,12 +56,11 @@
 
 | 依賴 | 用途 | 下列功能需要此依賴 |
 | --- | --- | --- |
-| MongoDB | 儲存帳戶、訂閱、工作、寄送歷史及已收集新聞 | 伺服器啟動及一般運作 |
+| MongoDB | 儲存帳戶、訂閱、工作、寄送歷史及已收集新聞，並提供相關公告佐證 | 伺服器啟動及一般運作 |
 | Cyberclawer / `vuln-scrape` | 擷取資料、發布來源目錄、遷移舊新聞集合 | 建立及維護新聞資料集 |
 | Zimbra | 驗證郵箱密碼、執行可選的雙重驗證、確認郵箱資料夾 | 一般使用者登入 |
 | SMTP 伺服器 | 寄送所有應用程式郵件 | 訂閱通知及手動／排程郵件 |
-| Tavily | 搜尋已選 CVE 的佐證資料 | 豐富報告產生 |
-| 相容的 `llama-server` 端點 | 產生 JSON 漏洞卡片及翻譯報告 JSON | 豐富報告及報告翻譯 |
+| 相容的 `llama-server` 端點 | 產生 JSON 報告卡片及翻譯報告 JSON | 豐富報告及報告翻譯 |
 | jsDelivr | 提供入口網站版面使用的 Bootstrap CSS、JavaScript 及 Bootstrap Icons | 完整瀏覽器樣式及對話框功能 |
 
 爬蟲是另一個獨立應用程式。本專案不含爬蟲實作，也不會安裝 MongoDB。本文提到的爬蟲指令須在爬蟲所在環境執行。
@@ -97,13 +96,12 @@ flowchart LR
     Scheduler --> NewsDB
     Scheduler --> Mail[SMTP 郵件服務]
     Features --> Mail
-    Features --> Search[Tavily 搜尋]
     Features --> LLM[llama-server]
 ```
 
 ### 2.1 主要技術
 
-套件名稱為 `webserver-rust`，版本 `0.1.2`，採用 Rust 2024 edition。Docker 建置映像和安裝程式以 Rust 1.91 為目標；實際依賴版本鎖定於 [Cargo.lock](../Cargo.lock)。
+套件名稱為 `webserver-rust`，版本 `1.1.0`，採用 Rust 2024 edition。Docker 建置映像和安裝程式以 Rust 1.91 為目標；實際依賴版本鎖定於 [Cargo.lock](../Cargo.lock)。
 
 | 範疇 | 程式庫或作法 |
 | --- | --- |
@@ -176,7 +174,7 @@ Zimbra 用戶端會另行建立 HTTP 用戶端，並套用 Zimbra 設定中的�
 
 目前 `page_context()` 將入口網站頁面語系固定為英文。舊有中文翻譯目錄仍供範本和測試使用；報告翻譯則有獨立處理方式。
 
-審閱選取項目存於瀏覽器 `localStorage` 的 `vulnerabilityReviewSelections`，選取的報告模式存於 `vulnerabilityReportGenerationMode`。這些選取狀態只在瀏覽器本機保存，不會同步成帳戶資料庫記錄。進行中的報告工作大約每兩秒輪詢一次；Operations 頁面每二十秒更新狀態。
+JSON 匯出用的審閱選取項目存於瀏覽器 `localStorage` 的 `vulnerabilityReviewSelections`。手動產生報告使用審閱頁當前的篩選表單。進行中的報告工作大約每兩秒輪詢一次，Operations 頁面每二十秒更新狀態。
 
 ### 3.3 建置、設定與部署檔案
 
@@ -207,7 +205,7 @@ Zimbra 用戶端會另行建立 HTTP 用戶端，並套用 Zimbra 設定中的�
 8. 只有 `RUST_SCHEDULER_ENABLED` 為真值時才啟動排程器。
 9. 綁定 `0.0.0.0:<PORT>`，從磁碟服務 `/static`，其他請求交由 `dispatch()` 處理。
 
-MongoDB 帳戶／索引／管理員初始化失敗會令啟動中止。因此登入頁能正常回應，代表的不只是 TCP 連接埠已開啟，但仍不能證明 Zimbra、SMTP、Tavily 或 LLM 可正常使用。
+MongoDB 帳戶／索引／管理員初始化失敗會令啟動中止。登入頁正常回應代表應用程式已開始監聽，並完成 MongoDB 初始化。請透過相應的流程驗證 Zimbra、SMTP 和 LLM。
 
 **每次重新啟動都會執行管理員初始化：**系統會用 `WEB_AUTH_BOOTSTRAP_PASSWORD` 再次建立 bcrypt 雜湊並寫入密碼，同時啟用帳戶、設為 `role=admin`，並將 `must_change_password` 清除。在 Settings 修改密碼不會同步更改該環境變數。若有意更改密碼，請同步更新部署設定；否則重新啟動時仍會套用設定中的密碼。變更 bootstrap 使用者名稱時，系統可能會沿用既有本機管理員記錄。
 
@@ -481,6 +479,7 @@ flowchart TD
   "bcc": [],
   "newsletter_profile": {
     "enabled": true,
+    "send_updated_news": false,
     "statistic_schedule_enabled": true,
     "filters": {
       "collections": ["cve", "hkcert"],
@@ -515,7 +514,7 @@ flowchart TD
 
 預設電子報設定檔：停用、沒有選取來源、沒有寄送游標、停用每月統計。
 
-預設報告設定檔：停用、CVE 範圍、`template` 模式、英文、停用排程、每星期一香港時間 09:00。豐富報告會正規化為 CVE 範圍。舊版報告表單儲存的空來源選取也會修正為 CVE；但選取模式下沒有來源的電子報設定檔不會比對任何資料。
+報告設定檔預設為停用，使用 CVE 來源、固定範本及英文，排程時間為星期一香港時間 09:00，預設停用排程。可在報告來源選擇器選取個別來源或所有來源。舊版表單儲存的空來源選取會使用 CVE。
 
 ### 7.4 儲存、預覽與通知行為
 
@@ -549,7 +548,7 @@ flowchart TD
 
 搜尋及自動選取的產品清單改為可選：省略、null 或合法的停用清單都不套用 CSV 限制；啟用時仍須提供有效且非空的資料列。不使用清單時，以 MongoDB count/sort/skip/limit 分頁，依 `observed_at` 及同時間的 `_id` 降冪排序。使用清單時保留同一順序再分頁。自動選取最多收集 2,001 筆匹配候選，超過 2,000 筆便要求縮小範圍；選取數量仍為 1–500。開啟頁面不會自動搜尋。
 
-已知嚴重程度為 Critical、High、Medium、Low。設定檔比對也接受後綴為 `Risk` 的值。未選嚴重程度時通常包含所有已知級別；未知嚴重程度要明確設為 `include_unknown`。Wiz 在審閱及設定檔比對中不受嚴重程度篩選限制，來源選取及其他篩選仍然適用。設定檔也保留 Zimbra 來源沒有嚴重程度的相容性例外。
+已知嚴重程度為 Critical、High、Medium、Low。設定檔比對也接受後綴為 `Risk` 的值。未選嚴重程度時通常包含所有已知級別。未知嚴重程度要明確設為 `include_unknown`。Wiz 在審閱及報告中不受嚴重程度篩選限制。已啟用並選取 Wiz 的電子報訂閱會寄送其寄送游標之後的所有 Wiz 事件。設定檔也保留 Zimbra 來源沒有嚴重程度的相容性例外。
 
 審閱 JSON 請求的篩選參數接受布林值、字串或數字，因此會正確識別瀏覽器傳入的 `"include_unknown":true`。GET 仍可使用 `include_unknown=true`。
 
@@ -675,6 +674,8 @@ GitHub 正規化會建立結構化公告／套件區塊及文字／Markdown 區�
 
 主旨只會直接替換 `{{title}}`、`{{collection}}` 及 `{{source_collection}}`，不是可執行任意邏輯的範本程式。共用額外內容／頁尾及來源欄位順序會套用至之後的正規化、預覽及寄送。
 
+NVD 採用共用主旨格式，有主要 CVE 編號時會用該編號替換 `{{title}}`。可編輯的內容區塊依儲存的欄位順序呈現，發布日期、更新日期及狀態顯示於來源資訊區。額外內容支援換行，以及無屬性的 `p`、`strong`、`em`、`b`、`i`、`br` 標籤。
+
 編輯器顯示的來源／範例，是新聞集合中每個來源最近觀測到的記錄。訂閱來源選擇器則使用爬蟲目錄，並會顯示目前沒有資料的來源。因此，有目錄但尚未產生記錄的來源，可以先供訂閱選取，之後才會出現在範本編輯器。
 
 編輯器設定會在需要時從資料庫讀取；核心應用程式設定則於啟動時載入。更新範本只影響後續呈現，不會修改已寄出的郵件。
@@ -727,8 +728,8 @@ flowchart TD
     Cursor -->|空白| Init[以目前時間初始化游標，結束此 tick]
     Cursor -->|無效| Error[記錄錯誤並保留游標]
     Cursor -->|有效| Scan[由舊至新掃描觀測時間較晚的記錄]
-    Scan --> Match[套用來源、嚴重程度、時間及產品清單條件]
-    Match --> Dedupe[略過已記錄的訂閱／To 收件人寄送]
+    Scan --> Match[套用來源、電子報篩選及修訂設定]
+    Match --> Dedupe[檢查每筆訂閱與 To 收件人的寄送紀錄]
     Dedupe --> Send[呈現範本並透過 SMTP 寄送]
     Send --> History[記錄成功寄送]
     History --> Advance[批次處理成功後推進游標]
@@ -738,13 +739,15 @@ flowchart TD
 
 電子報比對會先取得觀測時間的高水位快照，再查詢 `(cursor, high_watermark]` 範圍，並由舊到新掃描。目標批次為 100 筆符合條件的記錄；若最後一筆時間相同的記錄超過 100 筆，會全部納入再停止，以免因時間戳相同而漏寄。若篩選後掃描完畢，即使沒有公告匹配，也可將游標推至快照的高水位。
 
+新舊訂閱的 `send_updated_news` 預設均為關閉。排程器優先辨識來源的變更標記，也會比對來源時間。NVD 和 CVE 只有更新日期時會視為修訂。開關未啟用或在啟用前已觀測到的修訂，會在計入批次前略過。調整此開關會保留新公告游標及篩選雜湊。
+
 每筆符合條件記錄和每位 To 收件人會使用以下組合作重複檢查：
 
 ```text
 subscription_id + email + source_collection + selection_id
 ```
 
-新歷史記錄包含 `source_provider`，`source_collection` 也保留作來源標示，並另外記錄漏洞資料庫的實體名稱。沒有 `subscription_id` 的舊歷史不會阻擋新訂閱寄送。
+首次寄送需要尚未有符合上述條件的紀錄。修訂寄送需要既有寄送紀錄及較新的觀測時間。若修訂有來源時間，來源版本也必須較新。舊寄送記錄以 `sent_at` 補足缺少的版本或觀測時間。成功寄送記錄包含 `news_observed_at`、`is_update`，有來源版本時另記 `source_version_at`。修訂郵件主旨以 `[Updated]` 開頭，每次成功寄送均計入每月統計。新歷史記錄包含 `source_provider`，`source_collection` 也保留作來源標示，並另外記錄漏洞資料庫的實體名稱。沒有 `subscription_id` 的舊歷史不會阻擋新訂閱寄送。
 
 ### 10.4 失敗與復原
 
@@ -759,26 +762,22 @@ SMTP 和 MongoDB 之間沒有交易。如果 SMTP 已接受郵件，但資料庫
 
 ### 11.1 建立工作與資料儲存
 
-手動建立報告時可使用以下其中一種輸入：
+在 Vulnerability Reviews 選擇報告模式，按 **Generate Report** 提交篩選條件。系統涵蓋所有分頁的匹配記錄。管理員也可在 Reports 上傳從審閱頁匯出的 JSON，以固定範本建立報告。
 
-- JSON 欄位 `selections: [{"collection":"news","selection_id":"..."}]`。
-- multipart 上傳欄位 `json_file`，內容為來源文件陣列，而且每筆 `details` 都必須是物件。
-
-兩種方式皆接受 1 至 500 筆。上傳 JSON 上限是 20 MiB，低於中央 25 MiB 本文上限。豐富報告只接受 CVE 來源的選取項目，不接受 JSON 上傳。
-
-請求範例：
+報告端點接受與 `POST /api/reviews/search` 相同欄位的 JSON `filters` 物件、舊版 JSON `selections` 記錄 ID 陣列，或供固定範本使用的 multipart `json_file`。JSON 上傳上限為 20 MiB，格式為文件陣列，每筆須有 `details` 物件。套用包括產品清單在內的篩選條件後，若零筆或超過 500 筆，端點回傳 `400`。
 
 ```json
 {
-  "generation_mode": "template",
-  "report_language": "en",
-  "selections": [
-    {"collection": "news", "selection_id": "cve:CVE-2026-12345"}
-  ]
+  "generation_mode": "enriched_weekly",
+  "filters": {
+    "source_provider": ["nvd"],
+    "status": ["High", "Critical"],
+    "time_window": "week"
+  }
 }
 ```
 
-若使用不同的實體新聞集合，請在請求中使用已設定的集合名稱。伺服器會在建立工作前驗證選取項目，然後寫入有序的 `report_job_inputs`，並啟動 `reports::run()`。
+伺服器先將篩選結果的 MongoDB 記錄 ID 依序寫入 `report_job_inputs`，再建立工作及啟動 `reports::run()`。手動與排程報告使用設定指定的新聞集合。
 
 建立工作回應為 `202`，包含 ID 和初始狀態。固定範本工作建立時先標示為 `running`；豐富報告先標示為 `queued`。兩種工作接著由同一個非同步 runner 處理。`queued` 不代表有獨立且持久的工作佇列。
 
@@ -810,31 +809,23 @@ Runner 最多讀取 500 筆輸入，解析新聞記錄參照或使用上傳內�
 - 修復建議去重；若沒有建議則明確寫出「來源未提供」。
 - 特別保留 Splunk 概要區塊及受影響產品表格。
 
-此模式不需要 Tavily 或 LLM。輸出為結構化 `report` 文件，預覽時由 `templates/reports/generated.html` 呈現。
+此模式直接從來源記錄產生結構化的 `report` 文件，預覽時由 `templates/reports/generated.html` 呈現。
 
 ### 11.3 Enriched Weekly 豐富報告
 
-系統會逐一處理每個選取的 CVE：
-
-1. 以識別碼加上「vulnerability vendor advisory patch」建立搜尋字串。
-2. 以 advanced search 呼叫 Tavily，最多六筆結果，逾時 30 秒。
-3. 將來源記錄、選取的搜尋佐證和可選使用者提示傳給 LLM。
-4. 要求回傳包含 `cve_id`、`vendor`、`product`、`severity`、`what_happened`、`why_matters`、`how_to_respond` 及 `source_urls` 的 JSON。
-5. 回應必須是物件；缺失或非文字欄位會改填明確的「未確認」文字，來源 URL 則會換成搜尋結果中的 URL。
-6. 組合主管重點摘要和 `vulnerability_detail_table.rows`。
+1. 從報告來源擷取完整 CVE 編號，在設定指定的 MongoDB 新聞集合比對同一編號。佐證可來自其他日期及來源。
+2. 每筆主公告最多選三筆相關記錄，按 `observed_at` 由新到舊選取，並按記錄 ID 或來源連結去重。相關記錄為報告已涵蓋的 CVE 提供佐證。沒有 CVE 或查無相關記錄時，以原公告內容整理。
+3. 分批把來源內容、相關佐證及可選重點交給 LLM。系統驗證引用的佐證，並按受影響產品分組呈現。儲存於 MongoDB 的來源連結可列為引用。
 
 LLM 請求會送往 `<ENRICHED_LLM_BASE_URL>/chat/completions`，temperature 設為 0.1、`max_tokens=4096`，請求逾時 300 秒。系統從 `choices[0].message.content` 讀取內容；優先接受純 JSON，解析失敗時會嘗試擷取第一個至最後一個大括號之間的 JSON。此實作不會串流回應，也不會附上 bearer API key。
 
-`TAVILY_API_KEYS` 可設定為 JSON 字串陣列，但只會選第一個元素，而且必須非空；不會輪替金鑰或並行搜尋。若此環境變數無法解析成字串陣列，程式改用 `TAVILY_API_KEY`。若解析後的陣列為空，或第一個元素空白，產生工作會失敗。
-
-此流程只補充已提供的 CVE，不會從一般搜尋提示中發現額外 CVE。瀏覽器將可選提示限制在 200 字，但報告處理器沒有相同的明確長度檢查。
-
-任何搜尋或 LLM 失敗都會令工作失敗。目前沒有單筆備援、重試政策或快取使用流程，即使部分保留設定及工作中繼資料仍有這些名稱。
+瀏覽器將可選提示限制在 200 字。MongoDB 或 LLM 錯誤會記錄在報告日誌。
 
 ### 11.4 呈現、取消及刪除
 
 - 報告 JSON 儲存於 MongoDB。預覽／下載時才呈現 HTML；目前 runner 不會寫入報告 HTML 檔案。
-- 固定報告使用 `reports/generated.html`；豐富報告使用 `reports/enriched.html`。
+- 報告輸出儲存後即可預覽。產生報告期間，工作列表會顯示進度。
+- 固定報告使用 `reports/generated.html`。現行豐富報告使用 `reports/grouped.html`，較舊版本可使用 `reports/enriched.html`。
 - 報告顯示的產生時間是在呈現時取得，因此可能與工作完成時間不同。
 - 歷史最多回傳最新的 100 筆工作；摘要不含完整報告、HTML 或內部日誌。
 - 日誌需透過獨立端點讀取。
@@ -946,6 +937,7 @@ LLM 請求會送往 `<ENRICHED_LLM_BASE_URL>/chat/completions`，temperature 設
 | GET | `/api/subscriptions/collections` | 統一新聞集合中的目錄來源名稱及數量 |
 | GET | `/api/subscriptions/schema` | 預設值、設定檔／篩選定義、允許值及宣告限制 |
 | POST | `/api/subscriptions/preview` | `mode=create|update`；update 另需識別既有訂閱；只正規化，不儲存 |
+| POST | `/api/subscriptions/newsletter-email-preview` | 接受選填的 `subscription_id`、目錄內的 `source` 及草稿 `email_settings`。回傳範例公告的 `{subject, html}`。預設來源為 NVD。 |
 | POST | `/api/subscriptions/report-preview` | 傳入 `report_profile`；回傳數量／佐證／範例，最多匹配 100 筆 |
 | GET | `/api/subscriptions/vendor-product-template.csv` | 下載產品清單範例／範本 |
 | POST | `/api/subscriptions/vendor-product-import` | multipart `file`；回傳清單 JSON，不儲存 |
@@ -955,6 +947,8 @@ LLM 請求會送往 `<ENRICHED_LLM_BASE_URL>/chat/completions`，temperature 設
 | POST | `/api/subscriptions/{id}/send-statistic` | 須啟用電子報；立即寄送上月統計 |
 
 請使用訂閱清單回傳的 ObjectId 字串作為 `{id}`。仍有部分使用電郵地址的舊識別方式，但若要區分多筆訂閱，ObjectId 較可靠。沒有專用的 `GET /api/subscriptions/{id}`；請透過清單端點取得記錄。
+
+`newsletter_profile.email_settings` 的選填字串欄位為 `subject`、`extra` 及 `footer`。物件中省略的欄位沿用共用設定，附加內容及頁尾設為空字串時會隱藏。寫入物件會取代覆寫設定，傳入 `null` 或空物件會恢復全部沿用。更新時省略整個屬性會保留既有設定。預覽時提供訂閱 ID 並省略草稿設定，會使用儲存的覆寫設定。
 
 ### 13.3 審閱及電子報預覽
 
@@ -974,7 +968,7 @@ GET 搜尋可把產品清單 JSON 放在 `vendor_product_filter`，並重複傳�
 | 方法 | 路徑 | 輸入／輸出或副作用 |
 | --- | --- | --- |
 | GET | `/api/reports` | `{data:[...]}` 工作歷史，最多 100 筆 |
-| POST | `/api/reports` | JSON 選取項目或 multipart `json_file`；啟動非同步產生並回傳 `202` |
+| POST | `/api/reports` | JSON `filters`、舊版 `selections` 或固定範本 multipart `json_file`，啟動非同步產生並回傳 `202` |
 | GET | `/api/reports/{id}` | 公開工作中繼資料／進度 |
 | DELETE | `/api/reports/{id}` | 刪除已結束工作及其輸入／結果記錄 |
 | POST | `/api/reports/{id}/cancel` | 取消排隊中／執行中的工作 |
@@ -1082,16 +1076,14 @@ GET 搜尋可把產品清單 JSON 放在 `vendor_product_filter`，並重複傳�
 
 目前郵件程式只有 SMTP 主機名稱支援 JSON 後備設定。新增其他同名 JSON 欄位也不會設定其餘 SMTP 參數。
 
-### 14.5 搜尋與 LLM 設定
+### 14.5 報告 LLM 設定
 
 | 環境變數 | JSON 後備設定 | 程式行為 |
 | --- | --- | --- |
-| `TAVILY_API_KEY` | 無 | 單一搜尋金鑰後備值 |
-| `TAVILY_API_KEYS` | 無 | JSON 字串陣列；只選第一個金鑰，不會輪替 |
 | `ENRICHED_LLM_BASE_URL` | `/enriched/llm_base_url` | 預設 `http://localhost:9000/v1` |
 | `ENRICHED_LLM_MODEL` | `/enriched/llm_model` | 預設為空模型字串 |
 
-目前報告程式會固定使用 Tavily advanced 搜尋、最多六筆結果、30 秒搜尋逾時，以及前文所述的 LLM 溫度、token 與逾時設定。保留的 `/tavily/*`、其他 `/enriched/*` 與 `/report/*` JSON 設定尚未接入這些執行流程。快取清除端點不代表報告產生流程目前有使用快取。`/mongodb/local_database` 設定也未由 `Config::load()` 使用。
+相關公告查詢使用設定指定的 MongoDB 新聞集合。`/tavily/*` 是保留的舊設定。快取清除端點處理舊版快取集合。
 
 <a id="section-15"></a>
 ## 15. 本機開發與驗證
@@ -1103,7 +1095,7 @@ GET 搜尋可把產品清單 JSON 放在 `vendor_product_filter`，並重複傳�
 - 已初始化的開發新聞資料集及 crawler 來源目錄，以支援訂閱流程。
 - 若需測試終端使用者登入，須可連線至 Zimbra 並準備專用加密金鑰。
 - 若需測試寄信功能，須準備測試 SMTP 服務。
-- 只有測試豐富報告／翻譯時才需要 Tavily 和相容的 LLM 端點。
+- AI 報告和翻譯使用相容的 LLM 端點。
 - 安裝 Python 3 及 Git 以測試安裝程式；安裝 Node.js 以檢查瀏覽器程式碼語法。
 
 本機正常啟動時會寫入帳戶／初始化管理員資料，並可能補寫訂閱資料。請使用開發資料庫名稱及開發用 MongoDB URI。停用排程器不會停用訂閱異動所寄出的通知，也不會停用手動要求的統計郵件。
@@ -1309,7 +1301,7 @@ docker compose -p webserver-rust-setup \
 | 報告預覽數目剛好為 100 | 預覽最多列出 100 個結果；超過上限後並非完整總數 |
 | 審閱「包含未知」對 POST 沒有效果 | 目前 JSON 布林值解析有問題；直接請求可傳字串 `"true"` |
 | 自訂訂閱日期範圍似乎無效 | Profile 查詢未實作自訂上下界；審閱的自訂篩選屬另一條程式路徑 |
-| Enriched 報告失敗 | 檢查 Tavily 金鑰／HTTP 結果、LLM URL／模型連線、JSON 回應格式、輸入 CVE provider 及報告日誌 |
+| Enriched 報告失敗 | 檢查 MongoDB 連線、LLM URL／模型及 JSON 回應，以及報告日誌 |
 | 已完成的報告沒有寄出 | 手動報告不會寄送；排程完成監察約十分鐘後會逾時，程序重新啟動後也不會接續 |
 | 報告重新啟動後仍停在 queued／running | 沒有持久工作復原；請檢查後取消並視需要重新建立 |
 | 統計顯示為零 | 只統計此前一個香港時間月份內，該訂閱成功記錄且寄給 To 地址的電子報 |
@@ -1384,14 +1376,14 @@ UI payload → 預設值／驗證 → 儲存／公開格式
 | 報告排程 | 開始產生前先推進下次執行時間；不會逐次補跑錯過的 cron 時間 |
 | 排程報告寄送 | 使用簡化摘要；完成監察約十分鐘；沒有持久化重試 |
 | 報告語言 | 新報告使用英文；翻譯是獨立 LLM 工作 |
-| 豐富報告 | 每個 CVE 逐一呼叫；只用第一個 Tavily key；沒有啟用中的快取／重試／後備框架 |
+| 豐富報告 | 按完整 CVE 編號在 MongoDB 查找相關公告，再由 LLM 產生報告 |
 | Profile 日期範圍 | 已實作 daily／week；已儲存的自訂開始／結束時間不會套用 |
 | 審閱未知嚴重程度 | POST 的布林值解析有問題；傳字串格式可用 |
 | 授權資料持久化 | 使用動態 BSON 參照／範圍；沒有資料庫外鍵或 schema validator |
 | 庫存 | 按名稱／別名匹配並提供證據；不會評估已安裝軟體版本 |
 | 統計 | 計算成功記錄的 To 電子報提交；採用上一個香港時間月份；不是退信／開信分析 |
 | 保留政策 | 只有挑戰記錄使用 TTL；沒有啟用一般歷史記錄清理工作 |
-| 瀏覽器狀態 | 審閱選取項目及報告模式存於 localStorage；沒有與伺服器同步的選取清單 |
+| 瀏覽器狀態 | JSON 匯出用的審閱選取項目存於 localStorage |
 | 執行資產 | 範本／靜態檔案／設定位於檔案系統；翻譯字串編譯在執行檔內 |
 
 修改以上任何行為時，請同步更新原始碼、相關測試、操作指引及本文件。

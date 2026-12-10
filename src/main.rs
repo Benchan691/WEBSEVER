@@ -378,6 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = subscriptions::ensure_zimbra_subscriptions(&state).await {
         tracing::warn!(%error, "Unable to backfill Zimbra subscriptions");
     }
+    operations::ensure_delivery_indexes(&state).await?;
     reports::start_worker(state.clone());
     if scheduler_enabled {
         scheduler::start(state.clone());

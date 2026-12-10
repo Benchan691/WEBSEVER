@@ -111,6 +111,10 @@ pub fn environment(root: &Path) -> Environment<'static> {
                 }
                 "operations.operations" => "/operations".into(),
                 "operations.get_operations_health" => "/api/operations/health".into(),
+                "operations.get_newsletter_deliveries" => {
+                    "/api/operations/newsletter-deliveries".into()
+                }
+                "operations.get_news_scrape_counts" => "/api/operations/news-scrape-counts".into(),
                 "operations.get_newsletter_templates" => {
                     "/api/operations/newsletter-templates".into()
                 }

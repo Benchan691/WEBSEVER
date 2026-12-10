@@ -37,7 +37,7 @@
                 {% endif %}
             </dl>
             {% if current_user.auth_source == 'local' %}
-            <form id="profile-form" class="mb-4">
+            <form id="profile-form" class="mb-4" action="{{ url_for('auth.update_profile') }}">
                 <div class="mb-3">
                     <label for="profile-email" class="form-label">{{ t('Email (optional)') }}</label>
                     <input id="profile-email" type="email" class="form-control" autocomplete="email" value="{{ current_user.email }}">
@@ -50,7 +50,7 @@
             <p class="text-muted mb-0">{{ t('Your password and access permissions are managed by Zimbra.') }}</p>
             {% else %}
             <h3 class="h5 mb-3">{{ t('Change password') }}</h3>
-            <form id="password-form">
+            <form id="password-form" action="{{ url_for('auth.change_password') }}">
                 <div class="mb-3">
                     <label for="current-password" class="form-label">{{ t('Current password') }}</label>
                     <input id="current-password" type="password" class="form-control" autocomplete="current-password" maxlength="72" required>
@@ -80,7 +80,7 @@
     profile.addEventListener('submit', function (event) {
         event.preventDefault();
         message.className = 'alert d-none';
-        fetch('{{ url_for('auth.update_profile') }}', {
+        fetch(profile.action, {
             method: 'PUT',
             headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
             body: JSON.stringify({email: document.getElementById('profile-email').value.trim()})
@@ -102,7 +102,7 @@
     form.addEventListener('submit', function (event) {
         event.preventDefault();
         message.className = 'alert d-none';
-        fetch('{{ url_for('auth.change_password') }}', {
+        fetch(form.action, {
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
             body: JSON.stringify({

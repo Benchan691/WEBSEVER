@@ -684,7 +684,7 @@ async fn newsletters_tick(
                 newsletter_failure(state, id, &error).await;
                 return;
             }
-            let mut delivery = doc! {"subscription_id":id,"email":email,"source_provider":source,"source_collection":source,"selection_id":selection_id,"title":newsletter["title"].as_str().unwrap_or(""),"database":&state.cfg.vulnerabilities_database,"sent_at":bson::DateTime::now(),
+            let mut delivery = doc! {"subscription_id":id,"email":email,"source_provider":source,"source_collection":source,"selection_id":selection_id,"title":newsletter["title"].as_str().unwrap_or(""),"subject":&subject,"database":&state.cfg.vulnerabilities_database,"sent_at":bson::DateTime::now(),
             "news_observed_at": item.observed_at, "is_update": revised};
             if let Some(version) = source_version {
                 delivery.insert("source_version_at", version);

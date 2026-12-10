@@ -3,8 +3,15 @@
     const refreshMs = 20000;
     let templatesLoaded = false;
     let sourceListLoaded = false;
+    let newsletterDeliveriesLoaded = false;
+    let sourceScrapeCountsLoaded = false;
+    let newsletterDeliveryRequest = 0;
+    let sourceScrapeCountRequest = 0;
+    let selectedScrapeSource = '';
+    let newsletterDeliverySearchTimer = null;
     let resettingNewsletterRecords = false;
     let newsletterRowCount = 0;
+    const newsletterDeliveryState = { page: 1, pageSize: 50 };
     const editorState = { data: null, currentSource: '', dirty: false, previewToken: 0, commonBound: false };
     const failoverTab = document.getElementById('failover-tab');
     const failoverForm = document.getElementById('failover-form');
@@ -235,6 +242,263 @@
         schedule.textContent = settings.monthly_reset_enabled
             ? t('Resets on the first day of each month at 00:00 (Hong Kong time).')
             : t('Automatic monthly reset is off.');
+    }
+
+    function hktDateString(date) {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Hong_Kong',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).formatToParts(date);
+        const values = {};
+        parts.forEach(function (part) {
+            if (part.type !== 'literal') values[part.type] = part.value;
+        });
+        return values.year + '-' + values.month + '-' + values.day;
+    }
+
+    function moveIsoDate(value, days) {
+        const date = new Date(value + 'T00:00:00Z');
+        date.setUTCDate(date.getUTCDate() + days);
+        return date.toISOString().slice(0, 10);
+    }
+
+    function setNewsletterDeliveryRange(days) {
+        const from = document.getElementById('delivery-from');
+        const to = document.getElementById('delivery-to');
+        if (days == null) {
+            from.value = '';
+            to.value = '';
+        } else {
+            const today = hktDateString(new Date());
+            to.value = today;
+            from.value = moveIsoDate(today, -(days - 1));
+        }
+        document.querySelectorAll('[data-delivery-range]').forEach(function (button) {
+            button.classList.toggle('active', button.dataset.deliveryRange === (days == null ? 'all' : String(days)));
+        });
+        newsletterDeliveryState.page = 1;
+        loadNewsletterDeliveries();
+    }
+
+    function newsletterDeliveryUrl() {
+        const params = new URLSearchParams();
+        const search = document.getElementById('delivery-search').value.trim();
+        const from = document.getElementById('delivery-from').value;
+        const to = document.getElementById('delivery-to').value;
+        const source = document.getElementById('delivery-source').value;
+        const change = document.getElementById('delivery-change').value;
+        if (search) params.set('q', search);
+        if (from) params.set('from', from);
+        if (to) params.set('to', to);
+        if (source) params.set('source', source);
+        if (change) params.set('change', change);
+        params.set('page', String(newsletterDeliveryState.page));
+        params.set('page_size', String(newsletterDeliveryState.pageSize));
+        return pageConfig.deliveriesUrl + '?' + params.toString();
+    }
+
+    function renderNewsletterDeliverySources(sources) {
+        const select = document.getElementById('delivery-source');
+        const selected = select.value;
+        while (select.options.length > 1) select.remove(1);
+        (sources || []).forEach(function (source) {
+            const option = document.createElement('option');
+            option.value = source.id || '';
+            option.textContent = source.label || source.id || '';
+            select.appendChild(option);
+        });
+        select.value = selected;
+        if (select.value !== selected) select.value = '';
+    }
+
+    function renderNewsletterDeliveryHistory(body) {
+        const rows = Array.isArray(body.data) ? body.data : [];
+        const pagination = body.pagination || {};
+        const summary = body.summary || {};
+        const total = Number(pagination.total || summary.total || 0);
+        document.getElementById('delivery-total').textContent = String(total);
+        document.getElementById('delivery-recipients').textContent = String(
+            new Set(rows.map(function (row) { return row.recipient || ''; }).filter(Boolean)).size
+        );
+        document.getElementById('delivery-latest').innerHTML = summary.latest_sent_at
+            ? formatTime(summary.latest_sent_at, 'Asia/Hong_Kong') + ' HKT'
+            : '—';
+
+        const table = document.getElementById('delivery-rows');
+        const empty = document.getElementById('delivery-empty');
+        table.innerHTML = '';
+        empty.classList.toggle('d-none', rows.length !== 0);
+        rows.forEach(function (row) {
+            const tr = document.createElement('tr');
+            const account = row.account || row.recipient || row.subscription_id || '—';
+            const subject = row.subject || row.title || t('Newsletter');
+            const title = row.title || '';
+            const source = row.source_label || row.source || '—';
+            const type = row.is_update ? t('Updated email') : t('New email');
+            tr.innerHTML =
+                '<td class=\"small text-nowrap\">' + formatTime(row.sent_at, 'Asia/Hong_Kong') + '</td>' +
+                '<td><div class=\"fw-semibold\">' + escapeHtml(account) + '</div>' +
+                (row.organization && row.organization !== account
+                    ? '<div class=\"small text-muted\">' + escapeHtml(row.organization) + '</div>'
+                    : '') + '</td>' +
+                '<td class=\"small\">' + escapeHtml(row.recipient || '—') + '</td>' +
+                '<td><div class=\"fw-semibold\">' + escapeHtml(subject) + '</div>' +
+                (title && title !== subject
+                    ? '<div class=\"small text-muted\">' + escapeHtml(title) + '</div>'
+                    : '') + '</td>' +
+                '<td>' + escapeHtml(source) + '</td>' +
+                '<td><span class=\"badge ' + (row.is_update ? 'text-bg-info' : 'text-bg-success') + '\">' +
+                    escapeHtml(type) + '</span></td>';
+            const action = document.createElement('td');
+            action.className = 'text-end';
+            if (row.preview_url) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-outline-primary btn-sm text-nowrap';
+                button.innerHTML = '<i class=\"bi bi-eye me-1\" aria-hidden=\"true\"></i>' + escapeHtml(t('View'));
+                button.addEventListener('click', function () {
+                    openNewsletterPreview({
+                        title: subject,
+                        email: row.recipient || '',
+                        preview_url: row.preview_url,
+                    }, {username: account, email: row.recipient || ''});
+                });
+                action.appendChild(button);
+            } else {
+                action.textContent = '—';
+                action.classList.add('text-muted');
+            }
+            tr.appendChild(action);
+            table.appendChild(tr);
+        });
+
+        const currentPage = Number(pagination.page || newsletterDeliveryState.page);
+        const pageSize = Number(pagination.page_size || newsletterDeliveryState.pageSize);
+        const start = total === 0 ? 0 : ((currentPage - 1) * pageSize + 1);
+        const end = Math.min(currentPage * pageSize, total);
+        document.getElementById('delivery-page-summary').textContent = t(
+            'Showing {start}–{end} of {total}',
+            {start: start, end: end, total: total}
+        );
+        document.getElementById('delivery-prev').disabled = !pagination.has_previous;
+        document.getElementById('delivery-next').disabled = !pagination.has_next;
+        newsletterDeliveryState.page = currentPage;
+        renderNewsletterDeliverySources(body.sources || []);
+    }
+
+    function loadNewsletterDeliveries() {
+        const requestId = ++newsletterDeliveryRequest;
+        const loading = document.getElementById('delivery-history-loading');
+        const error = document.getElementById('delivery-history-error');
+        loading.classList.remove('d-none');
+        error.classList.add('d-none');
+        return requestJson(newsletterDeliveryUrl())
+            .then(function (body) {
+                if (requestId !== newsletterDeliveryRequest) return;
+                renderNewsletterDeliveryHistory(body);
+                newsletterDeliveriesLoaded = true;
+            })
+            .catch(function (requestError) {
+                if (requestId !== newsletterDeliveryRequest) return;
+                error.textContent = requestError.message || t('Unable to load newsletter deliveries.');
+                error.classList.remove('d-none');
+                newsletterDeliveriesLoaded = false;
+            })
+            .finally(function () {
+                if (requestId === newsletterDeliveryRequest) loading.classList.add('d-none');
+            });
+    }
+
+    function renderSelectedScrapeCount(sources, dateHkt) {
+        const selected = sources.find(function (source) {
+            return source.id === selectedScrapeSource;
+        });
+        document.getElementById('source-scrape-count').textContent = selected
+            ? Number(selected.count || 0).toLocaleString()
+            : '—';
+        document.getElementById('source-scrape-selected-label').textContent = selected
+            ? selected.label || selected.id
+            : t('Choose a source to see its count.');
+        document.getElementById('source-scrape-date').textContent = dateHkt
+            ? t('HKT date: {date}', {date: dateHkt})
+            : '';
+    }
+
+    function renderSourceScrapeCounts(body) {
+        const list = document.getElementById('source-scrape-list');
+        const sources = Array.isArray(body.sources) ? body.sources : [];
+        list.replaceChildren();
+        if (!sources.some(function (source) { return source.id === selectedScrapeSource; })) {
+            selectedScrapeSource = '';
+        }
+        if (!sources.length) {
+            const empty = document.createElement('div');
+            empty.className = 'small text-muted p-2';
+            empty.textContent = t('No sources are available.');
+            list.appendChild(empty);
+        } else {
+            sources.forEach(function (source, index) {
+                const label = document.createElement('label');
+                label.className = 'operations-scrape-source-option';
+                const radio = document.createElement('input');
+                radio.type = 'radio';
+                radio.name = 'source-scrape-provider';
+                radio.id = 'source-scrape-provider-' + index;
+                radio.value = source.id;
+                radio.checked = source.id === selectedScrapeSource;
+                label.classList.toggle('is-selected', radio.checked);
+                radio.addEventListener('change', function () {
+                    if (!radio.checked) return;
+                    selectedScrapeSource = source.id;
+                    list.querySelectorAll('.operations-scrape-source-option').forEach(function (option) {
+                        option.classList.toggle('is-selected', option.querySelector('input').checked);
+                    });
+                    renderSelectedScrapeCount(sources, body.date_hkt);
+                });
+                const name = document.createElement('span');
+                name.textContent = source.label || source.id;
+                label.append(radio, name);
+                list.appendChild(label);
+            });
+        }
+        renderSelectedScrapeCount(sources, body.date_hkt);
+        document.getElementById('source-scrape-updated').textContent = body.refreshed_at
+            ? t('Last refreshed (HKT): {time}', {time: formatTime(body.refreshed_at, 'Asia/Hong_Kong')})
+            : '';
+    }
+
+    function loadSourceScrapeCounts() {
+        const requestId = ++sourceScrapeCountRequest;
+        const loading = document.getElementById('source-scrape-loading');
+        const error = document.getElementById('source-scrape-error');
+        loading.classList.remove('d-none');
+        error.classList.add('d-none');
+        return requestJson(pageConfig.sourceScrapeCountsUrl)
+            .then(function (body) {
+                if (requestId !== sourceScrapeCountRequest) return;
+                renderSourceScrapeCounts(body);
+                sourceScrapeCountsLoaded = true;
+            })
+            .catch(function (requestError) {
+                if (requestId !== sourceScrapeCountRequest) return;
+                error.textContent = requestError.message || t('Unable to load today’s source counts.');
+                error.classList.remove('d-none');
+                sourceScrapeCountsLoaded = false;
+            })
+            .finally(function () {
+                if (requestId === sourceScrapeCountRequest) loading.classList.add('d-none');
+            });
+    }
+
+    function clearNewsletterDeliveryFilters() {
+        document.getElementById('delivery-search').value = '';
+        document.getElementById('delivery-from').value = '';
+        document.getElementById('delivery-to').value = '';
+        document.getElementById('delivery-source').value = '';
+        document.getElementById('delivery-change').value = '';
+        setNewsletterDeliveryRange(null);
     }
 
     function setNewsletterRecordResetBusy(busy) {
@@ -701,8 +965,12 @@
     document.getElementById('templates-tab').addEventListener('shown.bs.tab', function () {
         if (!templatesLoaded) loadTemplates();
     });
-    document.getElementById('source-list-tab').addEventListener('shown.bs.tab', function () {
+    document.getElementById('health-tab').addEventListener('shown.bs.tab', function () {
         if (!sourceListLoaded) loadSourceList();
+    });
+    document.getElementById('newsletter-records-tab').addEventListener('shown.bs.tab', function () {
+        if (!newsletterDeliveriesLoaded) loadNewsletterDeliveries();
+        if (!sourceScrapeCountsLoaded) loadSourceScrapeCounts();
     });
     document.getElementById('refresh-btn').addEventListener('click', function () {
         if (failoverTab && failoverTab.classList.contains('active')) {
@@ -711,11 +979,49 @@
             updateMaintenanceSettings();
         } else if (document.getElementById('templates-tab').classList.contains('active')) {
             loadTemplates();
-        } else if (document.getElementById('source-list-tab').classList.contains('active')) {
+        } else if (document.getElementById('newsletter-records-tab').classList.contains('active')) {
+            loadNewsletterDeliveries();
+            loadSourceScrapeCounts();
+            loadHealth();
+        } else if (document.getElementById('health-tab').classList.contains('active')) {
+            loadHealth();
             loadSourceList();
         } else {
             loadHealth();
         }
+    });
+    document.getElementById('delivery-search').addEventListener('input', function () {
+        clearTimeout(newsletterDeliverySearchTimer);
+        newsletterDeliverySearchTimer = setTimeout(function () {
+            newsletterDeliveryState.page = 1;
+            loadNewsletterDeliveries();
+        }, 250);
+    });
+    ['delivery-from', 'delivery-to', 'delivery-source', 'delivery-change'].forEach(function (id) {
+        document.getElementById(id).addEventListener('change', function () {
+            document.querySelectorAll('[data-delivery-range]').forEach(function (button) {
+                button.classList.remove('active');
+            });
+            newsletterDeliveryState.page = 1;
+            loadNewsletterDeliveries();
+        });
+    });
+    document.querySelectorAll('[data-delivery-range]').forEach(function (button) {
+        button.addEventListener('click', function () {
+            const range = button.dataset.deliveryRange;
+            setNewsletterDeliveryRange(range === 'all' ? null : Number(range));
+        });
+    });
+    document.getElementById('delivery-clear-filters').addEventListener('click', clearNewsletterDeliveryFilters);
+    document.getElementById('delivery-prev').addEventListener('click', function () {
+        if (newsletterDeliveryState.page > 1) {
+            newsletterDeliveryState.page -= 1;
+            loadNewsletterDeliveries();
+        }
+    });
+    document.getElementById('delivery-next').addEventListener('click', function () {
+        newsletterDeliveryState.page += 1;
+        loadNewsletterDeliveries();
     });
     document.getElementById('save-template-btn').addEventListener('click', saveEditor);
     document.getElementById('reset-all-newsletter-records').addEventListener('click', function () {
@@ -749,5 +1055,6 @@
         });
     }
     loadHealth();
+    loadSourceList();
     setInterval(loadHealth, refreshMs);
 })();

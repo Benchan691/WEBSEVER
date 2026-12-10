@@ -37,7 +37,7 @@ There are three distinct delivery products:
 | Scheduled report | Records matching an enabled report profile when its cron schedule becomes due | A report job and, after completion, a summary email |
 | Monthly newsletter statistics | Successful newsletter-delivery history for the preceding HKT calendar month | A personalized count and source-share email per To recipient |
 
-Administrators can also generate and translate reports manually. Creating a report through the Reports page does not send it to subscribers.
+Administrators can also generate reports from review filters and translate completed reports. Scheduled reports deliver email to subscribers.
 
 ### 1.1 What is implemented here
 
@@ -55,12 +55,11 @@ Administrators can also generate and translate reports manually. Creating a repo
 
 | Dependency | Responsibility | Required for |
 | --- | --- | --- |
-| MongoDB | Accounts, subscription state, jobs, delivery history, and collected news | Server startup and normal operation |
+| MongoDB | Accounts, subscriptions, jobs, history, collected news, and related advisory evidence | Server startup and normal operation |
 | Cyberclawer / `vuln-scrape` | Scraping, publishing the source catalog, and migrating old news collections | Populating and maintaining the news dataset |
 | Zimbra | Verifying mailbox credentials, performing optional 2FA, and ensuring a mailbox folder | Normal end-user sign-in |
 | SMTP server | Delivering all application email | Subscription notifications and scheduled/manual email |
-| Tavily | Searching for evidence about selected CVEs | Enriched report generation |
-| A compatible `llama-server` endpoint | Producing JSON vulnerability cards and translating report JSON | Enriched reports and report translation |
+| A compatible `llama-server` endpoint | Producing JSON report cards and translating report JSON | Enriched reports and report translation |
 | jsDelivr | Bootstrap CSS, Bootstrap JavaScript, and Bootstrap Icons used by the portal layout | Complete browser styling and modal behavior |
 
 The scraper is a separate application. This repository does not contain its scraping implementation or install MongoDB. The crawler commands mentioned here must be run in the crawler's environment.
@@ -95,13 +94,12 @@ flowchart LR
     Scheduler --> NewsDB
     Scheduler --> Mail[SMTP mail service]
     Features --> Mail
-    Features --> Search[Tavily search]
     Features --> LLM[llama-server]
 ```
 
 ### 2.1 Main technologies
 
-The package is `webserver-rust`, version `0.1.2`, using Rust edition 2024. The Docker builder and installer target Rust 1.91; exact dependency resolution is recorded in [Cargo.lock](../Cargo.lock).
+The package is `webserver-rust`, version `1.1.0`, using Rust edition 2024. The Docker builder and installer target Rust 1.91; exact dependency resolution is recorded in [Cargo.lock](../Cargo.lock).
 
 | Area | Library or approach |
 | --- | --- |
@@ -173,7 +171,7 @@ The template environment exposes `t()`, `url_for()`, and `nl2br`. `url_for()` is
 
 The portal page locale is currently forced to English in `page_context()`. Existing Chinese translation catalogs remain useful to templates and tests, and report translation has its own language handling.
 
-Review selections are stored in browser `localStorage` under `vulnerabilityReviewSelections`, and the selected report mode under `vulnerabilityReportGenerationMode`. Selection state is browser-local rather than an account database record. Report history polls approximately every two seconds while jobs are active; Operations refreshes health every twenty seconds.
+Review selections for JSON export are stored in browser `localStorage` under `vulnerabilityReviewSelections`. Report creation uses the current review filter form. Report history polls approximately every two seconds while jobs are active, and Operations refreshes health every twenty seconds.
 
 ### 3.3 Build, configuration, and deployment files
 
@@ -203,7 +201,7 @@ Review selections are stored in browser `localStorage` under `vulnerabilityRevie
 8. Start the scheduler only if `RUST_SCHEDULER_ENABLED` is truthy.
 9. Bind `0.0.0.0:<PORT>`, serve `/static` from disk, and send other requests through `dispatch()`.
 
-MongoDB account/index/bootstrap failures stop startup. A login page responding successfully therefore demonstrates more than a bound TCP port, but it does not prove that Zimbra, SMTP, Tavily, or the LLM are usable.
+MongoDB account/index/bootstrap failures stop startup. A successful login page response confirms the listener and MongoDB initialization. Verify Zimbra, SMTP, and the LLM through their corresponding workflows.
 
 **Bootstrap behavior on every restart:** the configured administrator password is bcrypt-hashed and written again from `WEB_AUTH_BOOTSTRAP_PASSWORD`; the account is enabled, assigned `role=admin`, and cleared of `must_change_password`. Changing the password in Settings does not change that environment variable. Keep the deployment setting synchronized with an intentional password change, or the configured value will take effect again at restart. Renaming the bootstrap username can reuse an existing local administrator record.
 
@@ -474,6 +472,7 @@ The example below shows a useful API payload. Profile/filter defaults are merged
   "bcc": [],
   "newsletter_profile": {
     "enabled": true,
+    "send_updated_news": false,
     "statistic_schedule_enabled": true,
     "filters": {
       "collections": ["cve", "hkcert"],
@@ -508,7 +507,7 @@ Internally, profiles normalize selected providers into `filters.sources` and set
 
 Default newsletter profile: disabled, no selected sources, no delivery cursor, monthly statistics disabled.
 
-Default report profile: disabled, CVE scope, `template` mode, English, schedule disabled, Monday 09:00 HKT cron. Enriched profiles normalize to CVE scope. Empty source selections saved by older report forms are also repaired to CVE; an empty selected newsletter source list matches nothing.
+The default report profile is disabled and uses the CVE source, Fixed Template, English, and a Monday 09:00 HKT cron with scheduling disabled. The report source picker supports individual providers and All sources. Older empty selected report scopes fall back to CVE.
 
 ### 7.4 Save, preview, and notification behavior
 
@@ -541,7 +540,7 @@ Review search supports `all`, `daily`, `week`, compatibility values `24h`, `7d`,
 
 Inventory is optional for search and auto-selection: omitted/null inventory and a valid disabled inventory apply no CSV restriction. An enabled inventory still requires valid, nonempty rows. Without inventory, search uses MongoDB count/sort/skip/limit with `observed_at` descending and `_id` descending for ties. With inventory, the matching cursor preserves that order before pagination. Auto-selection stops after 2,001 matching candidates and rejects more than 2,000, with or without inventory; the selected count remains 1–500. Page opening does not automatically launch a search.
 
-Known severity labels are Critical, High, Medium, and Low. Profile severity matching accepts an optional `Risk` suffix. An empty severity selection normally includes known severities; unknown data requires `include_unknown`. Wiz bypasses severity filtering in reviews and profiles, while source scope and all other filters still apply. Profile filtering also retains a compatibility exception for the Zimbra feed's missing severity.
+Known severity labels are Critical, High, Medium, and Low. Profile severity matching accepts an optional `Risk` suffix. An empty severity selection normally includes known severities. Unknown data requires `include_unknown`. Wiz bypasses severity filtering in reviews and reports. An enabled newsletter subscription that includes Wiz receives all Wiz incidents after its delivery cursor. Profile filtering also retains a compatibility exception for the Zimbra feed's missing severity.
 
 Review JSON requests accept booleans as well as strings/numbers for filter arguments, so the browser's `"include_unknown":true` is recognized. GET callers can continue to use `include_unknown=true`.
 
@@ -666,6 +665,8 @@ The normalizer accepts these ordered field IDs: `title`, `collection`, `overview
 
 The subject performs literal replacement of `{{title}}`, `{{collection}}`, and `{{source_collection}}`; it is not an arbitrary template program. Common extra/footer content and provider field order apply to subsequent normalization/previews and delivery.
 
+NVD substitutes its primary CVE ID for `{{title}}` when available, using the same subject pattern as other providers. Its editable sections follow the saved field order. Publication, modification, and status appear with the source metadata. Extra content supports line breaks and attribute-free `p`, `strong`, `em`, `b`, `i`, and `br` tags.
+
 The editor's provider/sample list comes from the latest observed record per provider in news. This differs from the subscription source picker, which uses the crawler catalog and includes empty sources. A catalog provider without records can be selectable for subscriptions before it appears in the template editor.
 
 Saved editor settings are fetched when needed, while the core application configuration is loaded at startup. Updating a template changes later renders; it does not rewrite sent messages.
@@ -717,8 +718,8 @@ flowchart TD
     Cursor -->|Empty| Init[Initialize current-time cursor; finish tick]
     Cursor -->|Invalid| Error[Record error; preserve cursor]
     Cursor -->|Valid| Scan[Scan newer observed records, oldest first]
-    Scan --> Match[Apply provider, severity, time, and inventory filters]
-    Match --> Dedupe[Skip recorded deliveries per subscription and To recipient]
+    Scan --> Match[Apply provider scope, newsletter filters and revision setting]
+    Match --> Dedupe[Check delivery history per subscription and To recipient]
     Dedupe --> Send[Render and send SMTP message]
     Send --> History[Record successful delivery]
     History --> Advance[Advance cursor after successful batch processing]
@@ -726,7 +727,9 @@ flowchart TD
 
 The scope hash covers `enabled` and the full saved filter object. On the next enabled tick after a scope change, the cursor is set to that tick's current time and no backlog is sent. This is a tick-time reset, not an immediate write when the user saves. Changing only recipients does not change this hash.
 
-Newsletter matching snapshots a high-watermark observation time, queries `(cursor, high_watermark]`, and scans oldest first. The target batch is 100 matching records, but all records sharing the final timestamp are included before stopping; this avoids losing timestamp ties. An exhausted filtered scan can advance to the snapshot watermark even when no advisory matches.
+Newsletter matching snapshots a high-watermark observation time, queries `(cursor, high_watermark]`, and scans oldest first. For subscriptions that include Wiz, new Wiz incidents in that range are eligible for delivery. The target batch is 100 matching records, but all records sharing the final timestamp are included before stopping to avoid losing timestamp ties. An exhausted filtered scan can advance to the snapshot watermark even when no advisory matches.
+
+`send_updated_news` is off by default, including for legacy subscriptions. Explicit source change markers take precedence. The scheduler also detects revisions by comparing source timestamps and treats NVD or CVE records with an update date and no publication date as revisions. It skips disabled or pre-opt-in revisions before counting matches. Changing this option keeps the newsletter cursor and filter hash.
 
 For each matching record and To recipient, the duplicate check uses:
 
@@ -734,7 +737,7 @@ For each matching record and To recipient, the duplicate check uses:
 subscription_id + email + source_collection + selection_id
 ```
 
-New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
+First deliveries require no matching receipt. An opted-in revision requires a prior receipt and a later observation. A dated revision must also advance the recorded source version. Legacy receipts use `sent_at` for missing version or observation dates. Successful submissions record `news_observed_at`, `source_version_at` when available, and `is_update`. Revision subjects begin with `[Updated]`, and each successful resend counts toward monthly statistics. New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
 
 ### 10.4 Failure and recovery semantics
 
@@ -748,26 +751,22 @@ The scheduler's successful cursor/status update is also a separate database oper
 
 ### 11.1 Job creation and storage
 
-Manual report creation accepts either:
+On Vulnerability Reviews, choose a generation mode and click **Generate Report** to submit the filter form. The report uses matching records across all result pages. An administrator can also upload exported JSON to create a fixed-template report from the Reports page.
 
-- JSON with `selections: [{"collection":"news","selection_id":"..."}]`.
-- Multipart upload with field `json_file`, containing an array of source documents whose `details` values are objects.
-
-Both accept 1–500 records. Uploaded JSON is limited to 20 MiB, within the central 25 MiB request limit. Enriched mode accepts only CVE provider selections and rejects uploaded JSON.
-
-Example request:
+The report endpoint accepts a JSON `filters` object with the same fields as `POST /api/reviews/search`, a legacy JSON `selections` array of collection/record IDs, or a multipart `json_file` for Fixed Template. Uploads accept up to 20 MiB and require an array of documents with a `details` object on each item. Filtered generation returns `400` when fewer than one or more than 500 records match, including any product inventory criteria.
 
 ```json
 {
-  "generation_mode": "template",
-  "report_language": "en",
-  "selections": [
-    {"collection": "news", "selection_id": "cve:CVE-2026-12345"}
-  ]
+  "generation_mode": "enriched_weekly",
+  "filters": {
+    "source_provider": ["nvd"],
+    "status": ["High", "Critical"],
+    "time_window": "week"
+  }
 }
 ```
 
-For a differently configured physical news collection, use its configured name. The server validates selected references before creating the job, then writes ordered `report_job_inputs` and spawns `reports::run()`.
+The server stores native MongoDB record IDs in ordered `report_job_inputs` before creating the job and spawning `reports::run()`. The configured news collection supplies both manual and scheduled reports.
 
 The creation response is `202` with an ID and initial status. A fixed-template job is initially stored as `running`; an enriched job begins as `queued`. Both then use the same asynchronous runner. The `queued` state does not refer to a separate durable worker queue.
 
@@ -799,31 +798,23 @@ There is no startup recovery pass to resume jobs whose process exited. Stored `q
 - Deduplicated recommendations or an explicit “not provided” statement.
 - Special preservation of Splunk overview blocks and affected-product tables.
 
-It requires neither Tavily nor an LLM. Output is a structured `report` document rendered by `templates/reports/generated.html` when requested.
+The source records supply all the data for the structured `report` document. On request, `templates/reports/generated.html` renders the report.
 
 ### 11.3 Enriched Weekly
 
-For each selected CVE, sequentially:
-
-1. Build a query from its identifier plus “vulnerability vendor advisory patch”.
-2. POST to Tavily with advanced search, maximum six results, and a thirty-second timeout.
-3. Pass the source record, selected search evidence, and optional user focus to the LLM.
-4. Ask for JSON fields `cve_id`, `vendor`, `product`, `severity`, `what_happened`, `why_matters`, `how_to_respond`, and `source_urls`.
-5. Require an object; replace missing/nontext card fields with explicit unconfirmed text and replace source URLs with URLs from the search results.
-6. Assemble an executive key-finding summary and `vulnerability_detail_table.rows`.
+1. Collect complete CVE IDs from the report's source records. Query the configured MongoDB news collection for the same IDs across providers and observation dates.
+2. For each source record, take up to three related records, newest by `observed_at` first, and deduplicate by record and source URL. Related records supply evidence for CVEs already in the report. Records without a CVE or a related match use their original content.
+3. Pass the source text, related evidence and optional focus to the LLM in batches. Validate cited evidence and assemble findings grouped by affected product. Stored source URLs can appear as citations.
 
 The LLM request targets `<ENRICHED_LLM_BASE_URL>/chat/completions`, sends temperature 0.1 and `max_tokens=4096`, and has a 300-second request timeout. The response is read from `choices[0].message.content`; plain JSON is preferred, with a fallback that extracts the first-to-last object braces. The implementation does not stream responses or attach a bearer API key.
 
-`TAVILY_API_KEYS` can contain a JSON string array, but only its first entry is selected, and that entry must be nonempty; there is no key rotation or parallel search scheduler. A parsed empty list or empty first entry causes generation to fail. When that variable cannot be parsed as a string array, the code falls back to `TAVILY_API_KEY`.
-
-This workflow enriches supplied CVEs. It does not discover additional CVEs from a general search prompt. The browser limits the optional focus to 200 characters; the report handler does not apply an equivalent explicit length check.
-
-Any search/LLM failure currently fails the job. There is no implemented per-item fallback, retry policy, or cache usage in this path, even though some retained configuration keys and job metadata use those names.
+The browser limits the optional focus to 200 characters. MongoDB or LLM errors are recorded in the report job log.
 
 ### 11.4 Rendering, cancellation, and deletion
 
 - Report JSON is persisted in MongoDB. HTML is rendered on demand for preview/download; the active runner does not write a report HTML file.
-- Fixed reports use `reports/generated.html`; enriched reports use `reports/enriched.html`.
+- Preview actions become available once the job has stored report output. The job row shows generation progress while the report is being prepared.
+- Fixed reports use `reports/generated.html`. Current enriched reports use `reports/grouped.html`, and older enriched reports can use `reports/enriched.html`.
 - The generated display timestamp is calculated during rendering, so it can differ from the job's completion time.
 - History returns at most 100 jobs, newest first, and omits the full report/HTML/internal logs from the summary representation.
 - Logs have a separate endpoint.
@@ -933,6 +924,7 @@ Paths are relative to the portal origin. Authentication uses cookies; there is n
 | GET | `/api/subscriptions/collections` | Catalog provider names and counts in the unified news collection |
 | GET | `/api/subscriptions/schema` | Defaults, profile/filter definitions, allowed values, and declared limits |
 | POST | `/api/subscriptions/preview` | `mode=create|update`; update also identifies saved subscription; normalize profiles without saving |
+| POST | `/api/subscriptions/newsletter-email-preview` | Optional `subscription_id`, catalog `source`, and draft `email_settings`. Returns `{subject, html}` rendered from a sample advisory. The default source is NVD. |
 | POST | `/api/subscriptions/report-preview` | `report_profile`; match count/evidence/examples, capped at 100 matched records |
 | GET | `/api/subscriptions/vendor-product-template.csv` | Download inventory example/template |
 | POST | `/api/subscriptions/vendor-product-import` | Multipart `file`; return inventory JSON without saving |
@@ -942,6 +934,8 @@ Paths are relative to the portal origin. Authentication uses cookies; there is n
 | POST | `/api/subscriptions/{id}/send-statistic` | Enabled newsletter required; immediately send previous-month statistics |
 
 Use ObjectId strings returned by the subscription list as `{id}`. Some legacy email-based identifier lookup remains, but IDs distinguish separate subscriptions more reliably. There is no dedicated `GET /api/subscriptions/{id}` handler; retrieve records through the list endpoint.
+
+`newsletter_profile.email_settings` accepts optional string values for `subject`, `extra`, and `footer`. An omitted field inside the object inherits the shared value. An empty `extra` or `footer` hides that section. A supplied object replaces the overrides. A `null` or empty object restores inheritance, and omitting the whole property on update preserves the saved overrides. When the preview request identifies a subscription and omits `email_settings`, it renders with the saved overrides.
 
 ### 13.3 Reviews and newsletter preview
 
@@ -961,7 +955,7 @@ For GET search, inventory is encoded as JSON in `vendor_product_filter`; repeate
 | Method | Path | Input/output or side effect |
 | --- | --- | --- |
 | GET | `/api/reports` | `{data:[...]}` job history, maximum 100 |
-| POST | `/api/reports` | JSON selections or multipart `json_file`; starts asynchronous generation; `202` |
+| POST | `/api/reports` | JSON `filters`, legacy `selections`, or Fixed Template multipart `json_file`. Starts asynchronous generation and returns `202` |
 | GET | `/api/reports/{id}` | Public job metadata/progress |
 | DELETE | `/api/reports/{id}` | Delete terminal job and associated input/result rows |
 | POST | `/api/reports/{id}/cancel` | Cancel queued/running job |
@@ -1073,16 +1067,14 @@ The encryption key is not validated during core config loading. Local administra
 
 Only the SMTP host has a JSON fallback in the current mail implementation. Adding similarly named JSON fields for the other SMTP settings does not configure them.
 
-### 14.5 Search and LLM settings
+### 14.5 Report LLM settings
 
 | Environment variable | JSON fallback | Code behavior |
 | --- | --- | --- |
-| `TAVILY_API_KEY` | None | Single search key fallback |
-| `TAVILY_API_KEYS` | None | JSON string array; first key selected, no rotation |
 | `ENRICHED_LLM_BASE_URL` | `/enriched/llm_base_url` | Default `http://localhost:9000/v1` |
 | `ENRICHED_LLM_MODEL` | `/enriched/llm_model` | Default empty model string |
 
-The current report code hardcodes Tavily advanced search, six results, thirty-second search timeout, and the LLM temperature/token/timeout settings described above. Retained `/tavily/*`, other `/enriched/*`, and `/report/*` JSON settings are not wired into those runtime paths. Cache purge endpoints do not imply that current generation uses caches. The `/mongodb/local_database` setting is also not used by `Config::load()`.
+Related advisory lookup uses the configured MongoDB news collection. The retained `/tavily/*` settings are legacy configuration. The cache purge endpoints handle legacy cache collections.
 
 ## 15. Local development and verification
 
@@ -1093,7 +1085,7 @@ The current report code hardcodes Tavily advanced search, six results, thirty-se
 - An initialized development news collection and crawler source catalog for subscription workflows.
 - Zimbra access and a dedicated encryption key when testing end-user login.
 - A test SMTP service when testing changes that send email.
-- Tavily and a compatible LLM endpoint only for enrichment/translation.
+- A compatible LLM endpoint for AI reports and translation.
 - Python 3 and Git for installer tests; Node.js for browser-script syntax checks.
 
 Normal local server startup writes account/bootstrap state and may backfill subscriptions. Use development database names and a development MongoDB URI. Disabling the scheduler does not disable notification emails sent by subscription mutations or manually requested statistics.
@@ -1299,7 +1291,7 @@ Logging includes account email and operational errors, but authentication code a
 | Report preview count is exactly 100 | Preview is capped at 100 matches; it is not an exact total beyond that cap |
 | Review “include unknown” has no effect on POST | Current JSON boolean decoding quirk; a direct request can use the string `"true"` |
 | Custom subscription date range seems ignored | Profile query does not implement custom bounds; review custom filtering is a separate code path |
-| Enriched report fails | Check Tavily key/HTTP result, reachable LLM URL/model, JSON response shape, input CVE provider, and report logs |
+| Enriched report fails | Check MongoDB access, the LLM URL/model and JSON response, and the report job log |
 | Completed report was not emailed | Manual reports do not send; scheduled monitors expire after about ten minutes and do not resume after restart |
 | Report stays queued/running after restart | No durable worker recovery; inspect, cancel, and recreate as appropriate |
 | Statistics show zero | Counts require this subscription's successfully recorded newsletter deliveries in the preceding HKT month and To address |
@@ -1373,14 +1365,14 @@ These are observed properties of this source snapshot, not guarantees of future 
 | Report scheduling | Next occurrence advances before generation; missed cron occurrences are not replayed individually |
 | Scheduled report delivery | Simplified summary; approximately ten-minute completion monitor; no persistent retry |
 | Report language | New reports in English; separate LLM translation jobs |
-| Enrichment | Sequential per-CVE requests; first configured Tavily key; no active cache/retry/fallback framework |
+| Enrichment | MongoDB related-advisory lookup by complete CVE ID, followed by LLM report generation |
 | Profile date ranges | Daily/week implemented; stored custom start/end not applied |
 | Review unknown severity | POST boolean parsing quirk; string form works |
 | Authorization persistence | Dynamic BSON references/scopes; no database foreign keys or schema validator |
 | Inventories | Name/alias matching with evidence; no deployed-version evaluation |
 | Statistics | Recorded To newsletter submissions; previous HKT month; not bounce/open analytics |
 | Retention | Challenge TTL only; no active general history-pruning task |
-| Browser state | Review selection and report mode in localStorage; no server-synchronized selection list |
+| Browser state | Review selections for JSON export are stored in localStorage |
 | Runtime assets | Templates/static/config are filesystem assets; translations compile into the binary |
 
 When changing any of these behaviors, update the source, relevant tests, operator expectations, and this guide together.
