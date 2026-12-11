@@ -9,25 +9,40 @@ IDs. MongoDB rollback uses the same rolling order and the existing volumes.
 
 ## Publish a change
 
-1. In a clean checkout of the production branch containing this workflow, set
-   the Cyberclawer commit and the previous approved versions in
-   [release-inputs.json](release-inputs.json). Use full commit IDs. The tag
-   fixes the web and operations source. For a MongoDB 7.0 patch, set the official
-   pinned digest and rehearse mixed versions and the reverse upgrade before
-   setting `mongo_rollback_verified` to `true`.
-2. Commit the reviewed changes, create the next tag, and push it. GitHub Actions
-   runs the checks and creates a draft with the four image archives and
-   operations bundle.
+1. In [release-inputs.json](release-inputs.json), pin the full Cyberclawer
+   commit ID and list the versions tested for direct upgrade in
+   `compatible_from`. Include the highest published `citic-vulnews-vX.Y.Z`
+   version. The tag fixes the web and operations source. Review MongoDB
+   changes as described below.
+2. Run the same read-only check as GitHub Actions with an authenticated
+   GitHub CLI. Replace the example tag with the intended new version.
 
    ~~~sh
-   git tag citic-vulnews-v1.0.0
-   git push origin refs/tags/citic-vulnews-v1.0.0
+   tag=citic-vulnews-v1.1.2
+   python3 -B deploy/citic-vulnews/update/release_policy.py "$tag"
    ~~~
 
-3. Review the draft and approve it from the computer holding the release key.
+   The check reads all release pages, ignores drafts, prereleases and
+   unrelated tags, and compares version numbers numerically. Only the first
+   release can use `installed-baseline` alone. An unavailable release history,
+   a non-increasing target version or a missing upgrade path stops the build.
+   Verify compatibility before adding a missing version.
+3. Commit the reviewed changes, create the tag and push it. GitHub Actions
+   checks the tagged inputs before building the four image archives and
+   operations bundle for the draft.
 
    ~~~sh
-   python3 deploy/citic-vulnews/update/publish-release.py citic-vulnews-v1.0.0 \
+   git tag "$tag"
+   git push origin "refs/tags/$tag"
+   ~~~
+
+4. Review the draft and approve it from the computer holding the release key.
+   The publisher checks the downloaded manifest, verifies every archive and
+   queries GitHub again before signing. If another release appeared while the
+   draft was waiting, check the new upgrade path and rebuild if necessary.
+
+   ~~~sh
+   python3 -B deploy/citic-vulnews/update/publish-release.py "$tag" \
      --key ~/.config/citic-vulnews/release-signing
    ~~~
 
@@ -35,6 +50,29 @@ IDs. MongoDB rollback uses the same rolling order and the existing volumes.
    allowlisted public key on all three nodes before publishing with it. If a
    release failed after changing a node or was rolled back, publish a higher
    corrected tag.
+
+## Review MongoDB changes
+
+Review both the portal and the pinned crawler for changes to stored documents,
+indexes and validators. The release author declares this decision in
+`mongo_schema`. The check cannot infer it from application code.
+Use `{"changed": false}` when the schema is unchanged. For a schema change,
+include both plans in the signed manifest. This example covers a field rename.
+
+```json
+{
+  "changed": true,
+  "migration": "Keep the old field, backfill the new field in batches and compare counts.",
+  "rollback": "Restore the old reader and keep both fields until writes have been reconciled."
+}
+```
+
+Plans appear in public release metadata. Keep credentials and private data out
+of them. The publisher displays both plans and stops before signing unless the
+reviewer adds `--confirm-mongo-plans`. This approval does not run a migration.
+For a MongoDB 7.0 binary patch, pin the official digest and rehearse mixed
+versions and the reverse upgrade before setting `mongo_rollback_verified` to
+`true`. Schema review and binary rollback verification are independent.
 
 ## Inspect production
 

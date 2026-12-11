@@ -123,17 +123,26 @@ def verified_manifest(folder, allowed_signers, tag):
             "-n", NAMESPACE, "-s", str(sig),
         ], stdin=stream, capture_output=True, timeout=10)
     require(checked.returncode == 0, "Release signature did not verify")
-    manifest = read_json(body)
-    require(manifest.get("schema") == 1 and manifest.get("tag") == tag
+    return validate_manifest(read_json(body), tag)
+
+
+def validate_compatible_from(tag, compatible):
+    target = version(tag)
+    require(isinstance(compatible, list) and compatible, "compatible_from must be a non-empty list")
+    for item in compatible:
+        if item != "installed-baseline":
+            require(isinstance(item, str) and TAG.fullmatch(item) and version(item) < target,
+                    "compatible_from must list installed-baseline or earlier CITIC_VULNEWS release tags")
+
+
+def validate_manifest(manifest, tag):
+    """Check the same manifest contract before signing and after signature verification."""
+    require(isinstance(manifest, dict) and manifest.get("schema") == 1 and manifest.get("tag") == tag
             and manifest.get("image_format") == IMAGE_FORMAT, "Release tag or schema differs")
-    version(tag)
     sources = manifest.get("commits", {})
     require(set(sources) == {"web", "crawler", "operations"} and
             all(COMMIT.fullmatch(v) for v in sources.values()), "Invalid release commits")
-    compatible = manifest.get("compatible_from", [])
-    require(isinstance(compatible, list) and compatible and
-            all(item == "installed-baseline" or version(item) < version(tag) for item in compatible),
-            "Release must declare compatible earlier versions")
+    validate_compatible_from(tag, manifest.get("compatible_from"))
     images = manifest.get("images", {})
     require(set(images) == set(COMPONENTS) and all(
         isinstance(value, str) and value.startswith("sha256:") and SHA.fullmatch(value[7:])

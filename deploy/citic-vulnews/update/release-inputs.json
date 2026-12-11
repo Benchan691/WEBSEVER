@@ -4,7 +4,11 @@
   "mongo_image": "mongo@sha256:b6421fd6d1c5ded6377b397d8983e2f82e2100dc5123332dcfda2065a472be5b",
   "compatible_from": [
     "installed-baseline",
-    "citic-vulnews-v1.0.0"
+    "citic-vulnews-v1.0.0",
+    "citic-vulnews-v1.1.1"
   ],
+  "mongo_schema": {
+    "changed": false
+  },
   "mongo_rollback_verified": false
 }

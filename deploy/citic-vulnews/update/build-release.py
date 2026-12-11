@@ -76,6 +76,7 @@ def main():
         "schema": 1, "tag": args.tag, "assets": assets, "images": images, "image_format": IMAGE_FORMAT,
         "commits": {"web": web, "crawler": crawler, "operations": web},
         "compatible_from": inputs["compatible_from"], "mongo_version": patch.group(1),
+        "mongo_schema": inputs["mongo_schema"],
         "mongo_rollback_verified": inputs["mongo_rollback_verified"],
     })
 
