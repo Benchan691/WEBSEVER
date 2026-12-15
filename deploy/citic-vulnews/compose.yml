@@ -66,12 +66,13 @@ services:
     environment:
       APP_CONFIG: /app/config/config.json
       WEBSERVER_ROOT: /app
+      ZIMBRA_REVIEWS_ENABLED: "${ZIMBRA_REVIEWS_ENABLED:-true}"
       CITIC_VULNEWS_HA: "true"
       PORT: "9100"
       WEB_DATABASE: web
       VULNERABILITIES_DATABASE: vulnerabilities
       VULNERABILITIES_COLLECTION: news
-      NEWSLETTER_CVE_GROUPING_ENABLED: "${NEWSLETTER_CVE_GROUPING_ENABLED:-false}"
+      NEWSLETTER_CVE_GROUPING_ENABLED: "${NEWSLETTER_CVE_GROUPING_ENABLED:-true}"
       PILOT_REPLICA_READINESS: "1"
       RUST_DURABLE_REPORT_JOBS: "1"
       PILOT_MAINTENANCE_ALERTS: "true"
@@ -103,7 +104,7 @@ services:
     environment:
       MONGO_DB: vulnerabilities
       MONGO_COLLECTION: news
-      NEWSLETTER_CVE_GROUPING_ENABLED: "${NEWSLETTER_CVE_GROUPING_ENABLED:-false}"
+      NEWSLETTER_CVE_GROUPING_ENABLED: "${NEWSLETTER_CVE_GROUPING_ENABLED:-true}"
       TZ: Asia/Hong_Kong
     extra_hosts: *mongo-hosts
     volumes:

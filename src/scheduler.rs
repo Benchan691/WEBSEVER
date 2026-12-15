@@ -524,6 +524,7 @@ async fn newsletters_tick(
         "filters_hash",
         "filters",
         "send_updated_news",
+        "combine_related_cves",
     ] {
         snapshot.insert(
             format!("newsletter_profile.{field}"),
@@ -601,8 +602,10 @@ async fn newsletters_tick(
             return;
         }
     };
-    let grouping = combined_newsletters::enabled(state, profile);
-    let batch = if grouping {
+    // Product-filtered subscriptions keep the same cursor when grouping is toggled.
+    let uses_scrape_completion = combined_newsletters::uses_scrape_completion(state, profile);
+    let grouping = uses_scrape_completion && profile["combine_related_cves"] == true;
+    let batch = if uses_scrape_completion {
         subscriptions::match_finished_scrapes(state, profile, cursor_time, updates_enabled_at, 100)
             .await
             .map_err(|error| format!("Unable to query finished newsletter scrapes: {error}"))
@@ -618,7 +621,7 @@ async fn newsletters_tick(
         }
     };
     let mut delivery_snapshot = snapshot.clone();
-    if grouping {
+    if uses_scrape_completion {
         for field in ["emails", "cc", "bcc"] {
             delivery_snapshot.insert(field, sub.get(field).cloned().unwrap_or(Bson::Null));
         }
@@ -629,6 +632,8 @@ async fn newsletters_tick(
                 .cloned()
                 .unwrap_or(Bson::Null),
         );
+    }
+    if grouping {
         let settings = combined_newsletters::DeliverySettings {
             subscription_id: id,
             owner: sub.get_object_id("managed_by_user_id").ok(),
@@ -705,7 +710,7 @@ async fn newsletters_tick(
         };
         for (email, source_version) in pending {
             let _account_changes = auth::ACCOUNT_CHANGES.read().await;
-            let delivery_filter = if grouping || revised {
+            let delivery_filter = if uses_scrape_completion || revised {
                 delivery_snapshot.clone()
             } else {
                 doc! {"_id":id, "newsletter_profile.enabled":true}

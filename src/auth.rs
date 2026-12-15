@@ -985,6 +985,137 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for a disposable database"]
+    async fn zimbra_sessions_can_review_and_only_access_their_own_reports() {
+        use crate::reviews::search_tests::test_state;
+        use axum::{
+            body::{Body, to_bytes},
+            extract::State,
+            http::Request,
+        };
+
+        let mut state = test_state().await;
+        let owner = ObjectId::new();
+        let own_report = ObjectId::new();
+        let other_report = ObjectId::new();
+        let zimbra = doc! {
+            "_id": owner, "auth_source": "zimbra", "role": "user",
+            "username": "owner@example.test", "email": "owner@example.test",
+        };
+        let local = doc! {
+            "_id": ObjectId::new(), "auth_source": "local", "role": "user",
+            "username": "local", "email": "local@example.test",
+        };
+        accounts(&state)
+            .insert_many([&zimbra, &local])
+            .await
+            .unwrap();
+        db::collection(&state.web, "report_jobs")
+            .insert_many([
+                doc! {"_id": own_report, "managed_by_user_id": owner, "status": "completed"},
+                doc! {"_id": other_report, "managed_by_user_id": ObjectId::new(), "status": "completed"},
+            ])
+            .await
+            .unwrap();
+        db::collection(&state.vuln, "news")
+            .insert_one(doc! {"_id":"nvd:2026-12345","code":"CVE-2026-12345","severity":"High","source":{"provider":"nvd"}})
+            .await
+            .unwrap();
+
+        let zimbra_cookie = session_cookie(&state, &zimbra);
+        let local_cookie = session_cookie(&state, &local);
+        let call = async |state: &AppState, method: Method, path: &str, cookie: Option<&str>| {
+            let mut request = Request::builder().method(method).uri(path);
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie.split(';').next().unwrap());
+            }
+            crate::dispatch(
+                State(state.clone()),
+                request
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+        };
+        let signed_in = Some(zimbra_cookie.as_str());
+        let page = call(&state, Method::GET, "/reviews", signed_in).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("href=\"&#x2f;reviews\""));
+        assert!(html.contains("id=\"review-send-email-modal\""));
+        for path in [
+            "/api/reviews/search",
+            "/generated-newsletters/nvd/nvd%3A2026-12345/preview",
+            "/reports",
+        ] {
+            assert_eq!(
+                call(&state, Method::GET, path, signed_in).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            call(&state, Method::POST, "/api/reviews/send-email", signed_in)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "The empty request reaches review email validation",
+        );
+
+        let jobs = call(&state, Method::GET, "/api/reports", signed_in).await;
+        assert_eq!(jobs.status(), StatusCode::OK);
+        let body = to_bytes(jobs.into_body(), 1024 * 1024).await.unwrap();
+        let jobs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(jobs["data"].as_array().unwrap().len(), 1);
+        assert_eq!(jobs["data"][0]["id"], own_report.to_hex());
+        let other_url = format!("/api/reports/{other_report}");
+        assert_eq!(
+            call(&state, Method::GET, &other_url, signed_in)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        for (method, path) in [
+            (Method::GET, "/operations"),
+            (Method::POST, "/api/reports/evidence-cache/purge"),
+        ] {
+            assert_eq!(
+                call(&state, method, path, signed_in).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            call(
+                &state,
+                Method::GET,
+                "/api/reviews/search",
+                Some(&local_cookie)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            call(&state, Method::GET, "/api/reviews/search", None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.cfg.file = json!({"zimbra":{"reviews_enabled":false}});
+        assert_eq!(
+            call(&state, Method::GET, "/reviews", signed_in)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        state.web.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI"]
     async fn portal_account_deletion_is_admin_only_and_cleans_linked_subscriptions() {
         use crate::reviews::search_tests::{report_request, test_state};

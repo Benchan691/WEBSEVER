@@ -23,7 +23,7 @@ fn default_filters() -> Value {
 }
 fn default_profile(kind: &str) -> Value {
     if kind == "newsletter" {
-        json!({"enabled":false,"send_updated_news":false,"filters":default_filters(),"delivery_cursor":"","cve_delivery_cutoff":"","statistic_schedule_enabled":false})
+        json!({"enabled":false,"send_updated_news":false,"combine_related_cves":false,"filters":default_filters(),"delivery_cursor":"","cve_delivery_cutoff":"","statistic_schedule_enabled":false})
     } else {
         let mut filters = default_filters();
         filters["collections"] = json!(["cve"]);
@@ -261,6 +261,9 @@ async fn profile(state: &AppState, kind: &str, input: &Value) -> Result<Value, S
         if !profile["send_updated_news"].is_boolean() {
             return Err("Send updated news must be true or false.".into());
         }
+        if !profile["combine_related_cves"].is_boolean() {
+            return Err("Combine related CVEs must be true or false.".into());
+        }
         if let Some(settings) = profile.as_object_mut().unwrap().remove("email_settings")
             && let Some(validated) = newsletters::validate_email_settings(&settings)?
         {
@@ -465,6 +468,8 @@ fn public(document: &Document) -> Value {
     profile.remove("cve_delivery_cutoff");
     let send_updates = profile.get("send_updated_news") == Some(&Value::Bool(true));
     profile.insert("send_updated_news".into(), json!(send_updates));
+    let combine_related_cves = profile.get("combine_related_cves") == Some(&Value::Bool(true));
+    profile.insert("combine_related_cves".into(), json!(combine_related_cves));
     profile.insert(
         "email_settings".into(),
         saved_email_settings(document).unwrap_or(Value::Null),
@@ -626,16 +631,29 @@ fn subscription_emails(document: &Document) -> Vec<String> {
 }
 
 fn newsletter_profile_variants(profile: Document) -> Vec<Document> {
-    let mut alternative = profile.clone();
-    let setting = alternative.remove("send_updated_news");
+    // On a legacy profile either preference can be missing or appended by a
+    // dotted update. MongoDB compares the order of embedded document fields.
+    let mut field_orders = HashSet::<Vec<String>>::from([profile.keys().cloned().collect()]);
     let mut variants = vec![profile];
-    if setting == Some(Bson::Boolean(false)) {
-        variants.push(alternative.clone());
+    for field in [
+        "send_updated_news",
+        "combine_related_cves",
+        "send_updated_news",
+    ] {
+        for index in 0..variants.len() {
+            let mut alternative = variants[index].clone();
+            let setting = alternative.remove(field).unwrap_or(Bson::Boolean(false));
+            if setting == Bson::Boolean(false)
+                && field_orders.insert(alternative.keys().cloned().collect())
+            {
+                variants.push(alternative.clone());
+            }
+            alternative.insert(field, setting);
+            if field_orders.insert(alternative.keys().cloned().collect()) {
+                variants.push(alternative);
+            }
+        }
     }
-    // MongoDB compares embedded documents in field order. The first explicit
-    // preference on a legacy profile is appended by the dotted update.
-    alternative.insert("send_updated_news", setting.unwrap_or(Bson::Boolean(false)));
-    variants.push(alternative);
     variants
 }
 
@@ -2756,6 +2774,15 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 .pointer("/newsletter_profile/send_updated_news")
                 .and_then(Value::as_bool);
             newsletter["send_updated_news"] = json!(send_updates.unwrap_or(was_sending_updates));
+            let combine_related_cves = ctx
+                .json
+                .pointer("/newsletter_profile/combine_related_cves")
+                .and_then(Value::as_bool);
+            let was_combining = old_newsletter
+                .and_then(|profile| profile.get_bool("combine_related_cves").ok())
+                .unwrap_or(false);
+            newsletter["combine_related_cves"] =
+                json!(combine_related_cves.unwrap_or(was_combining));
             let report = match profile(state, "report", &data["report_profile"]).await {
                 Ok(v) => v,
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
@@ -2839,6 +2866,16 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
                 }
                 if let Some(enabled) = send_updates {
                     update.insert("newsletter_profile.send_updated_news", enabled);
+                }
+                if let Some(enabled) = combine_related_cves {
+                    update.insert("newsletter_profile.combine_related_cves", enabled);
+                    write_filter.insert(
+                        "newsletter_profile.combine_related_cves",
+                        old_newsletter
+                            .and_then(|profile| profile.get("combine_related_cves"))
+                            .cloned()
+                            .unwrap_or(Bson::Null),
+                    );
                 }
                 if email_settings_input.is_some() {
                     write_email_settings(&mut update, &mut unset, &newsletter["email_settings"]);
@@ -3243,7 +3280,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI and no SMTP_HOST"]
-    async fn newsletter_update_preference_defaults_and_preserves_delivery_state() {
+    async fn newsletter_preferences_default_and_preserve_delivery_state() {
         use crate::reviews::search_tests::{report_request, test_state};
         assert!(std::env::var_os("SMTP_HOST").is_none());
         let state = test_state().await;
@@ -3269,7 +3306,11 @@ mod tests {
                 json!({"enabled":true,"filters":{"collections":["nvd","cve"]}}),
                 false,
             ),
-            ("opted-in", json!({"send_updated_news":true}), true),
+            (
+                "opted-in",
+                json!({"send_updated_news":true, "combine_related_cves":true}),
+                true,
+            ),
         ] {
             let (status, body) = call(
                 Method::POST,
@@ -3288,6 +3329,7 @@ mod tests {
                 .unwrap();
             let profile = saved.get_document("newsletter_profile").unwrap();
             assert_eq!(profile.get_bool("send_updated_news").unwrap(), enabled);
+            assert_eq!(profile.get_bool("combine_related_cves").unwrap(), enabled);
             assert_eq!(
                 saved.get_datetime(NEWSLETTER_UPDATES_ENABLED_AT).is_ok(),
                 enabled
@@ -3307,7 +3349,7 @@ mod tests {
         let cursor = "2026-01-02T00:00:00Z";
         let success = bson::DateTime::parse_rfc3339_str(cursor).unwrap();
         subscriptions.update_one(lookup.clone(), doc! {
-            "$unset":{"newsletter_profile.send_updated_news":""},
+            "$unset":{"newsletter_profile.send_updated_news":"","newsletter_profile.combine_related_cves":""},
             "$set":{
                 "newsletter_profile.delivery_cursor":cursor, "newsletter_profile.filters_hash":"saved-hash",
                 "newsletter_profile.last_success_at":success,
@@ -3324,8 +3366,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        let original = public_row().await;
+        assert_eq!(original["newsletter_profile"]["send_updated_news"], false);
         assert_eq!(
-            public_row().await["newsletter_profile"]["send_updated_news"],
+            original["newsletter_profile"]["combine_related_cves"],
             false
         );
 
@@ -3333,7 +3377,7 @@ mod tests {
             Method::PUT,
             &path,
             json!({
-                "newsletter_profile":{"send_updated_news":"true"},
+                "newsletter_profile":{"combine_related_cves":"true"},
             }),
         )
         .await;
@@ -3347,7 +3391,7 @@ mod tests {
             Method::PUT,
             &path,
             json!({
-                "newsletter_profile":{"send_updated_news":true},
+                "newsletter_profile":{"send_updated_news":true, "combine_related_cves":true},
             }),
         )
         .await;
@@ -3367,6 +3411,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["newsletter_profile"]["send_updated_news"], true);
+        assert_eq!(body["newsletter_profile"]["combine_related_cves"], true);
         assert_eq!(
             body["newsletter_profile"]["filters"]["sources"],
             json!(["nvd", "cve"])
@@ -3391,8 +3436,24 @@ mod tests {
             assert_eq!(profile.get_datetime("last_success_at").unwrap(), &success);
             let row = public_row().await;
             assert_eq!(row["newsletter_profile"]["send_updated_news"], enabled);
+            assert_eq!(row["newsletter_profile"]["combine_related_cves"], true);
             assert!(row.get(NEWSLETTER_UPDATES_ENABLED_AT).is_none());
         }
+        let (status, _) = call(
+            Method::PUT,
+            &path,
+            json!({"newsletter_profile":{"combine_related_cves":false}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            public_row().await["newsletter_profile"]["combine_related_cves"],
+            false
+        );
+        let saved = load().await;
+        let profile = saved.get_document("newsletter_profile").unwrap();
+        assert_eq!(profile.get_str("delivery_cursor").unwrap(), cursor);
+        assert_eq!(profile.get_str("filters_hash").unwrap(), "saved-hash");
         state.web.drop().await.unwrap();
     }
 

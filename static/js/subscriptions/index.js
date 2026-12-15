@@ -33,6 +33,7 @@
     let listRequestId = 0;
     let editorDirty = false, saving = false;
     let initialNewsletterFilters = '';
+    let initialCombineRelatedCves = false;
     let initialNewsletterEmailSettings = '';
     let initialSubscriptionPayload = '';
     let newsletterVendorProductFilter = emptyVendorProductFilter();
@@ -679,6 +680,10 @@
             },
             report_profile: buildReportProfilePayload().report_profile,
         };
+        const combineRelatedCves = document.getElementById('newsletter-combine-related-cves').checked;
+        if (!editingId || combineRelatedCves !== initialCombineRelatedCves) {
+            payload.newsletter_profile.combine_related_cves = combineRelatedCves;
+        }
         const newsletterFilters = readFilters('newsletter');
         // Preserve the saved delivery scope when only other settings changed.
         if (!editingId || JSON.stringify(newsletterFilters) !== initialNewsletterFilters) {
@@ -806,6 +811,8 @@
         setNewsletterEmailSettings(newsletter.email_settings);
         initialNewsletterEmailSettings = JSON.stringify(readNewsletterEmailSettings());
         document.getElementById('newsletter-send-updated-news').checked = newsletter.send_updated_news === true;
+        initialCombineRelatedCves = newsletter.combine_related_cves === true;
+        document.getElementById('newsletter-combine-related-cves').checked = initialCombineRelatedCves;
         document.getElementById('newsletter-statistic-schedule-enabled').checked = newsletter.statistic_schedule_enabled === true;
         document.getElementById('report-enabled').checked = report.enabled; setFilters('report', report.filters);
         setVendorProductImportBusy(false);

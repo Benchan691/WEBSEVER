@@ -14,8 +14,8 @@
 | 功能 | 說明 | 使用者 |
 |---|---|---|
 | **Subscriptions** | 設定收件人、Newsletter 新公告通知、報告條件及排程 | 所有已登入使用者；管理員可管理全部訂閱 |
-| **Vulnerability Reviews** | 依產品清單和嚴重程度搜尋公告、預覽電郵、選取漏洞 | 本機管理員 |
-| **Reports** | 查看報告進度、歷史和翻譯結果，或上傳匯出的 JSON 產生固定範本報告 | 本機管理員 |
+| **Vulnerability Reviews** | 依產品清單和嚴重程度搜尋公告、預覽電郵、選取漏洞 | Zimbra 使用者及本機管理員 |
+| **Reports** | 查看報告進度、歷史和翻譯結果，或上傳匯出的 JSON 產生固定範本報告 | Zimbra 使用者可查看自己的報告；本機管理員可查看所有報告 |
 | **Operations** | 查看排程及電郵狀態、調整 Newsletter 範本、查看來源網址 | 本機管理員 |
 | **Settings** | 查看帳戶資料；本機帳戶可更改電郵和密碼 | 所有已登入使用者 |
 
@@ -30,7 +30,7 @@ flowchart TD
     Sources["安全公告來源"] --> Portal["平台整理公告"]
     Portal --> NewsFilter["Newsletter 訂閱條件"]
     NewsFilter --> NewMail["符合條件的新公告電郵"]
-    Portal --> Review["管理員在 Vulnerability Reviews 搜尋及選取"]
+    Portal --> Review["在 Vulnerability Reviews 搜尋及選取"]
     Review --> ManualReport["手動建立 HTML 報告"]
     Portal --> ReportFilter["Report profile 篩選及排程"]
     ReportFilter --> ScheduledReport["定期報告電郵"]
@@ -47,7 +47,7 @@ flowchart TD
 
 首次登入後，系統會建立你的個人訂閱，並確認 Zimbra 郵箱內有 `news` 資料夾；如沒有便會建立。訂閱建立後仍是關閉狀態，需要自行設定和啟用。
 
-Zimbra 使用者可使用 **Subscriptions** 和 **Settings**，並只可查看及管理自己的訂閱。自動建立的個人訂閱不能刪除；自行新增的訂閱可以刪除。
+Zimbra 使用者可使用 **Subscriptions**、**Vulnerability Reviews**、**Reports** 和 **Settings**，並可管理自己的訂閱及報告。自動建立的個人訂閱受到保護，自行新增的訂閱可以刪除。
 
 ### 本機管理員
 
@@ -80,7 +80,8 @@ Newsletter feed 會將符合篩選條件的新公告寄到 To、CC 和 BCC 收�
 4. 如需包括沒有嚴重程度資料的公告，勾選 **Include unknown severity**。
 5. 如需只接收與公司產品有關的公告，匯入產品清單 CSV。
 6. 如需接收已寄送公告的後續修訂，開啟 **Send updated news**。此選項預設關閉。
-7. 檢查清單及收件人，按 **Save** 儲存。
+7. 如需合併相關 CVE，在已啟用產品清單的訂閱中開啟 **Combine related CVEs into one email**。同一廠商公告、來源及已完成掃描中至少有四個符合條件的不同 CVE，才會合併成一封 HKCERT 格式電郵。此選項預設關閉。
+8. 檢查清單及收件人，按 **Save** 儲存。
 
 產品清單 CSV 必須使用以下四個欄位名稱：
 
@@ -157,7 +158,7 @@ Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹
 
 自動建立的 Zimbra 個人訂閱不可刪除，但可編輯。使用者可以新增及刪除自己建立的其他訂閱；本機管理員可以管理所有訂閱。Newsletter 和 Report profile 在同一訂閱中各自獨立，可只啟用其中一項。
 
-## 漏洞審閱（管理員）
+## 漏洞審閱
 
 在 **Vulnerability Reviews** 可搜尋安全公告、預覽 Newsletter 電郵、選取記錄並建立報告。
 
@@ -180,7 +181,7 @@ Report profile 用來篩選 CVE 記錄及設定報告排程。預覽會顯示匹
 - **Clear Selection** 會清空選取清單；**Clear** 會重設搜尋篩選條件。
 - 選取記錄後，按 **Export JSON** 匯出。
 
-## 建立、檢視及翻譯報告（管理員）
+## 建立、檢視及翻譯報告
 
 ### 手動建立報告
 
@@ -255,7 +256,8 @@ Newsletter 區域會顯示遞送游標、已寄送數量、最近一次電郵及
 |---|---|
 | 無法登入 | 確認使用完整 Zimbra 電郵地址及正確密碼；如有雙重驗證要求，輸入最新六位數代碼。 |
 | 登入後看不到個人訂閱 | 重新載入 **Subscriptions**。首次 Zimbra 登入會建立個人訂閱；若仍沒有資料，請聯絡管理員。 |
-| 看不到 Reviews、Reports 或 Operations | 這些功能只向本機管理員開放。請聯絡管理員確認權限。 |
+| 看不到 Reviews 或 Reports | 請聯絡管理員確認該部署的 Zimbra 漏洞審閱設定。 |
+| 看不到 Operations | 此頁面供本機管理員使用。 |
 | Review 搜尋不能開始 | 先按 **Download CSV template**，填好 `vendor` 和 `product` 欄位後重新上傳。 |
 | CSV 匯入失敗 | 標題列須為 `vendor,product,vendor_aliases,product_aliases`；`vendor` 和 `product` 不可留空，別名以 `|` 分隔。 |
 | Newsletter 已啟用但沒有新電郵 | 確認收件人、來源、嚴重程度和產品篩選條件。更改篩選後不會補寄舊公告；再請管理員檢查 Operations 狀態。 |

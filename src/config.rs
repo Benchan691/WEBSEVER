@@ -139,6 +139,15 @@ impl Config {
             .unwrap_or(default)
     }
 
+    pub(crate) fn newsletter_grouping_available(&self) -> bool {
+        let setting = self.value(
+            "NEWSLETTER_CVE_GROUPING_ENABLED",
+            "/newsletter/cve_grouping_enabled",
+            Value::Bool(false),
+        );
+        setting == true || setting == 1 || matches!(setting.as_str(), Some("yes" | "on"))
+    }
+
     pub fn production_ha(&self) -> bool {
         self.web_database == "web"
             && self.vulnerabilities_database == "vulnerabilities"

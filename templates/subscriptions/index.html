@@ -77,6 +77,14 @@
                                 <label class="form-check-label" for="newsletter-send-updated-news">{{ t('Send updated news') }}</label>
                                 <div id="newsletter-send-updated-news-help" class="form-text">{{ t('Resend revisions of announcements already delivered through this subscription.') }}</div>
                             </div>
+                            <div class="form-check form-switch mb-3">
+                                <input id="newsletter-combine-related-cves" class="form-check-input" type="checkbox" aria-describedby="newsletter-combine-related-cves-help">
+                                <label class="form-check-label" for="newsletter-combine-related-cves">{{ t('Combine related CVEs into one email') }}</label>
+                                <div id="newsletter-combine-related-cves-help" class="form-text">
+                                    {{ t('Groups four or more matching CVEs from the same bulletin, source, and scrape. Requires an enabled product list.') }}
+                                    {% if not newsletter_grouping_available %}{{ t('Combined delivery is paused on this deployment.') }}{% endif %}
+                                </div>
+                            </div>
                             <div id="newsletter-fields"></div>
                             <details id="newsletter-email-settings" class="border rounded p-3 mt-3">
                                 <summary class="fw-semibold">{{ t('Email Settings') }}</summary>
@@ -178,5 +186,5 @@
 }|tojson }}</script>
 <script src="{{ url_for('static', filename='js/shared/collection-picker.js', v='20260921-1') }}"></script>
 <script src="{{ url_for('static', filename='js/shared/recipient-inputs.js', v='20261124-1') }}"></script>
-<script src="{{ url_for('static', filename='js/subscriptions/index.js', v='20261202-account-delete') }}"></script>
+<script src="{{ url_for('static', filename='js/subscriptions/index.js', v='20261215-newsletter-grouping') }}"></script>
 {% endblock %}

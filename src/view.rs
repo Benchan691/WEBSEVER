@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn browser_pages_render_with_rust_template_functions() {
         let env = environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
-        let context = json!({"locale":"ch","html_lang":"zh-Hans","i18n_catalog":{},"current_user":{"username":"admin","role":"admin","auth_source":"local","email":"","organization":""},"is_admin":true,"is_top_admin":true,"is_organization_admin":false,"config":{"ACCOUNT_HUB_ENABLED":false},"request":{"path":"/reviews","full_path":"/reviews","blueprint":"review","endpoint":""},"collection_name":"cve_review","initial_error":null});
+        let context = json!({"locale":"ch","html_lang":"zh-Hans","i18n_catalog":{},"current_user":{"username":"admin","role":"admin","auth_source":"local","email":"","organization":""},"is_admin":true,"is_top_admin":true,"can_review_vulnerabilities":true,"newsletter_grouping_available":true,"is_organization_admin":false,"config":{"ACCOUNT_HUB_ENABLED":false},"request":{"path":"/reviews","full_path":"/reviews","blueprint":"review","endpoint":""},"collection_name":"cve_review","initial_error":null});
         for name in [
             "auth/login.html",
             "auth/settings.html",

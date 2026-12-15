@@ -114,7 +114,11 @@ After a successful Zimbra `AuthRequest`, the service ensures the configured `new
 
 ## Vulnerability Reviews
 
-In **Vulnerability Reviews**, use **Search keyword** to find advisory identifiers,
+Signed-in Zimbra users and local administrators can open **Vulnerability Reviews**.
+Zimbra users can search, preview, copy, email and export advisories, and view the
+reports they create. Local administrators manage **Operations**.
+
+Use **Search keyword** to find advisory identifiers,
 titles, descriptions, vendors or products. Keywords match any entered word
 without case sensitivity. Use **Sources** to narrow search and auto-selection
 to any combination of providers. Source, severity and scrape-date filters can be combined.
@@ -136,6 +140,13 @@ Existing subscriptions default to empty copy lists. A new Zimbra subscription
 starts with the account's email as its To recipient; users can replace it with
 other addresses. Login and startup preserve saved recipients, while the Zimbra
 account and subscription ownership remain unchanged.
+
+To receive combined HKCERT emails, open **Subscriptions**, edit a subscription,
+and turn on **Combine related CVEs into one email** under **Newsletter**. The
+setting is off by default. With the product list enabled, the scheduler combines
+four or more distinct matching CVEs due for the recipient when they share a vendor
+bulletin, source and completed Cyberclawer scrape. If the AI summary is unavailable,
+the individual advisories are sent in the same cycle.
 
 Download each person's saved product inventories using **Download saved CSV**
 in the newsletter or report section of the subscription editor.

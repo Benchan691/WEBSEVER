@@ -3,12 +3,12 @@
   "ingress_image": "nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3",
   "mongo_image": "mongo@sha256:b6421fd6d1c5ded6377b397d8983e2f82e2100dc5123332dcfda2065a472be5b",
   "compatible_from": [
-    "citic-vulnews-v1.1.1"
+    "citic-vulnews-v1.1.2"
   ],
   "mongo_schema": {
     "changed": true,
-    "migration": "Roll out with NEWSLETTER_CVE_GROUPING_ENABLED=false. No backfill or validator change is required. After all web and crawler nodes run this release, enable the flag for both services together. Completed scrapes add optional advisory provenance, a scrape run collection and indexes. The scheduler records grouped delivery receipts with per-advisory members.",
-    "rollback": "Disable grouping in both services while the new scheduler is still running. Let it record confirmed SMTP deliveries and resolve any uncertain attempts against SMTP records. Preserve newsletter cursors. If a confirmed group can still fall after a legacy cursor, create idempotent legacy per-advisory receipts for its members with the original subscription, recipient, source, observation and source version before restoring older images. Preserve the additive metadata, grouped receipts and indexes."
+    "migration": "No backfill or validator changes are required. Existing subscriptions default to individual email. The subscription editor stores an optional newsletter_profile.combine_related_cves boolean. The deployment collects the same optional scrape metadata as v1.1.2 to support account opt-in.",
+    "rollback": "Disable NEWSLETTER_CVE_GROUPING_ENABLED for both services before restoring v1.1.2 so its earlier deployment-wide grouping rule does not override account preferences. While the new scheduler is available, record confirmed deliveries and reconcile uncertain attempts. Preserve subscription settings, cursors, and delivery history. The previous release can read existing grouped receipts."
   },
   "mongo_rollback_verified": false
 }

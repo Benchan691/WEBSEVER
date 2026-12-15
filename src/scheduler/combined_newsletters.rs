@@ -17,14 +17,9 @@ const ATTEMPTS: &str = "newsletter_group_attempts";
 const MINIMUM_CVES: usize = 4;
 const SUMMARY_PROMPT: &str = "Write a combined bulletin summary";
 
-pub(super) fn enabled(state: &AppState, profile: &Value) -> bool {
-    let setting = state.cfg.value(
-        "NEWSLETTER_CVE_GROUPING_ENABLED",
-        "/newsletter/cve_grouping_enabled",
-        json!(false),
-    );
+pub(super) fn uses_scrape_completion(state: &AppState, profile: &Value) -> bool {
     let inventory = &profile["filters"]["vendor_product_filter"];
-    (setting == true || setting == 1 || matches!(setting.as_str(), Some("yes" | "on")))
+    state.cfg.newsletter_grouping_available()
         && inventory["enabled"] == true
         && inventory["rows"]
             .as_array()

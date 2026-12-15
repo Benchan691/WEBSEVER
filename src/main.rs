@@ -89,6 +89,15 @@ impl ReqCtx {
             .as_ref()
             .is_some_and(|user| auth::is_admin(user, &state.cfg))
     }
+    fn can_review_vulnerabilities(&self, state: &AppState) -> bool {
+        self.is_admin(state)
+            || (state.cfg.value(
+                "ZIMBRA_REVIEWS_ENABLED",
+                "/zimbra/reviews_enabled",
+                Value::Bool(true),
+            ) == Value::Bool(true)
+                && self.user.as_ref().and_then(auth::zimbra_email).is_some())
+    }
     pub fn is_top_admin(&self, state: &AppState) -> bool {
         self.user
             .as_ref()
@@ -158,6 +167,8 @@ fn page_context(ctx: &ReqCtx, state: &AppState, extras: Value) -> Value {
         "i18n_catalog": serde_json::from_str::<Value>(include_str!("../config/translations.json")).unwrap_or(json!({})).get(&locale).cloned().unwrap_or(json!({})),
         "current_user": ctx.user.as_ref().map(auth::public_user),
         "is_admin": ctx.is_admin(state), "is_top_admin": ctx.is_top_admin(state),
+        "can_review_vulnerabilities": ctx.can_review_vulnerabilities(state),
+        "newsletter_grouping_available": state.cfg.newsletter_grouping_available(),
         "is_organization_admin": ctx.is_organization_admin(state),
         "config": {"ZIMBRA_ENABLED": true},
         "app_name": if state.cfg.production_ha() { Some("CITIC_VULNEWS") } else { None },
@@ -217,12 +228,12 @@ fn guard(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             view::redirect("/settings")
         });
     }
-    let admin = ctx.path.starts_with("/api/reviews")
+    let review = ctx.path.starts_with("/api/reviews")
         || ctx.path.starts_with("/reviews")
         || ctx.path.starts_with("/api/reports")
         || ctx.path.starts_with("/reports")
-        || ctx.path.starts_with("/api/operations")
         || ctx.path.starts_with("/generated-newsletters/");
+    let admin = ctx.path.starts_with("/api/operations");
     let top = matches!(
         ctx.path.as_str(),
         "/admin/sub-admins" | "/operations" | "/set-news"
@@ -232,9 +243,16 @@ fn guard(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         || ctx.path.starts_with("/api/reports/search-cache/")
         || ctx.path.starts_with("/api/operations/newsletter-")
         || ctx.path == "/api/operations/source-list";
-    if top && !ctx.is_top_admin(state) || admin && !ctx.is_admin(state) {
+    let access_error = if top && !ctx.is_top_admin(state) || admin && !ctx.is_admin(state) {
+        Some("Administrator access required.")
+    } else if review && !ctx.can_review_vulnerabilities(state) {
+        Some("Vulnerability Reviews access required.")
+    } else {
+        None
+    };
+    if let Some(message) = access_error {
         return Some(if ctx.is_api() {
-            view::error(StatusCode::FORBIDDEN, "Administrator access required.")
+            view::error(StatusCode::FORBIDDEN, message)
         } else {
             render(state, ctx, "errors/403.html", json!({})).with_status(StatusCode::FORBIDDEN)
         });

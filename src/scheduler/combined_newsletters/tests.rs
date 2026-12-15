@@ -110,7 +110,7 @@ fn subscription(emails: &[&str], after: bson::DateTime) -> Document {
     doc! {
         "_id": ObjectId::new(), "emails": emails,
         "newsletter_profile": {
-            "enabled":true, "filters":db::json_doc(&filters).unwrap(),
+            "enabled":true, "combine_related_cves":true, "filters":db::json_doc(&filters).unwrap(),
             "filters_hash":text_hash(&json!({"enabled":true,"filters":filters})),
             "delivery_cursor":after.try_to_rfc3339_string().unwrap(),
             "email_settings":{"subject":"[Fixture] {{source_collection}} {{title}}"},
@@ -152,7 +152,10 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
     let (model, server, calls) = stub_model("{}").await;
     state.cfg.file =
         json!({"newsletter":{"cve_grouping_enabled":true},"enriched":{"llm_base_url":model}});
-    let sub = subscription(&["customer@example.test"], date(1));
+    let mut sub = subscription(&["customer@example.test"], date(1));
+    sub.get_document_mut("newsletter_profile")
+        .unwrap()
+        .remove("combine_related_cves");
     let id = sub.get_object_id("_id").unwrap();
     let subs = db::collection(&state.web, "sub_account");
     subs.insert_one(&sub).await.unwrap();
@@ -194,6 +197,14 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
             .get_str("delivery_cursor"),
     );
 
+    subs.update_one(
+        doc! {"_id":id},
+        doc! {
+            "$set":{"newsletter_profile.combine_related_cves":true},
+        },
+    )
+    .await
+    .unwrap();
     news.insert_many(&rows[2..]).await.unwrap();
     runs.update_one(
         doc! {"_id":"run"},
@@ -232,6 +243,25 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
             .await
             .unwrap(),
         4
+    );
+
+    let mut unconfigured = subscription(&["legacy@example.test"], date(1));
+    unconfigured
+        .get_document_mut("newsletter_profile")
+        .unwrap()
+        .remove("combine_related_cves");
+    subs.insert_one(&unconfigured).await.unwrap();
+    let individual_sends = AtomicUsize::new(0);
+    newsletters_tick(&state, &unconfigured, async |_, _, _, _, _| {
+        individual_sends.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })
+    .await;
+    assert_eq!(individual_sends.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "legacy subscriptions do not call AI"
     );
     state.web.drop().await.unwrap();
     server.abort();
