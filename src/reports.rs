@@ -760,6 +760,35 @@ fn parse_json_content(content: &str) -> Result<Value, String> {
     serde_json::from_str(candidate).map_err(|_| "AI response contained invalid JSON.".into())
 }
 async fn llama_json(state: &AppState, prompt: &str, compact: bool) -> Result<Value, String> {
+    llama_json_request(
+        state,
+        prompt,
+        compact.then(|| json!({"type":"json_object"})),
+        4096,
+    )
+    .await
+}
+
+pub(crate) async fn llama_json_with_schema(
+    state: &AppState,
+    prompt: &str,
+    schema: Value,
+) -> Result<Value, String> {
+    llama_json_request(
+        state,
+        prompt,
+        Some(json!({"type":"json_object","schema":schema})),
+        512,
+    )
+    .await
+}
+
+async fn llama_json_request(
+    state: &AppState,
+    prompt: &str,
+    response_format: Option<Value>,
+    max_tokens: u32,
+) -> Result<Value, String> {
     let base = state.cfg.value(
         "ENRICHED_LLM_BASE_URL",
         "/enriched/llm_base_url",
@@ -772,10 +801,10 @@ async fn llama_json(state: &AppState, prompt: &str, compact: bool) -> Result<Val
         "{}/chat/completions",
         base.as_str().unwrap_or("").trim_end_matches('/')
     );
-    let mut payload = json!({"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Do not include markdown."},{"role":"user","content":prompt}],"temperature":0.1,"max_tokens":4096});
-    if compact {
+    let mut payload = json!({"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Do not include markdown."},{"role":"user","content":prompt}],"temperature":0.1,"max_tokens":max_tokens});
+    if let Some(format) = response_format {
         payload["chat_template_kwargs"] = json!({"enable_thinking":false});
-        payload["response_format"] = json!({"type":"json_object"});
+        payload["response_format"] = format;
     }
     let response = state
         .http

@@ -600,6 +600,17 @@ pub fn normalize(document: &Value, source: &str, config: &Value) -> Value {
     normalize_with_email_settings(document, source, config, &Value::Null)
 }
 
+pub(crate) fn email_subject(title: &str, source: &str, config: &Value, settings: &Value) -> String {
+    settings["subject"]
+        .as_str()
+        .or_else(|| config["common"]["subject"].as_str())
+        .filter(|subject| !subject.trim().is_empty())
+        .unwrap_or(DEFAULT_SUBJECT)
+        .replace("{{title}}", title)
+        .replace("{{collection}}", source)
+        .replace("{{source_collection}}", source)
+}
+
 pub(crate) fn normalize_with_email_settings(
     document: &Value,
     source: &str,
@@ -1422,13 +1433,12 @@ pub(crate) fn normalize_with_email_settings(
     let order = field_order(source, config);
     let custom = |field| email_settings.get(field).and_then(Value::as_str);
     let shared = |field: &str| config["common"][field].as_str();
-    let subject = custom("subject")
-        .or_else(|| shared("subject"))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_SUBJECT)
-        .replace("{{title}}", primary_cve.as_deref().unwrap_or(&title))
-        .replace("{{collection}}", source)
-        .replace("{{source_collection}}", source);
+    let subject = email_subject(
+        primary_cve.as_deref().unwrap_or(&title),
+        source,
+        config,
+        email_settings,
+    );
     let footer = custom("footer")
         .or_else(|| shared("footer").filter(|s| !s.is_empty()))
         .unwrap_or_else(|| labels["footer"].as_str().unwrap_or(""));

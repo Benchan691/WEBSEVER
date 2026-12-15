@@ -1,14 +1,14 @@
 {
-  "crawler_commit": "d5c1546494f1e587c0a3b47de722ef590b683357",
+  "crawler_commit": "bb0440df1e51365d2fac58a2bdfa1559e16e986e",
   "ingress_image": "nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3",
   "mongo_image": "mongo@sha256:b6421fd6d1c5ded6377b397d8983e2f82e2100dc5123332dcfda2065a472be5b",
   "compatible_from": [
-    "installed-baseline",
-    "citic-vulnews-v1.0.0",
     "citic-vulnews-v1.1.1"
   ],
   "mongo_schema": {
-    "changed": false
+    "changed": true,
+    "migration": "Roll out with NEWSLETTER_CVE_GROUPING_ENABLED=false. No backfill or validator change is required. After all web and crawler nodes run this release, enable the flag for both services together. Completed scrapes add optional advisory provenance, a scrape run collection and indexes. The scheduler records grouped delivery receipts with per-advisory members.",
+    "rollback": "Disable grouping in both services while the new scheduler is still running. Let it record confirmed SMTP deliveries and resolve any uncertain attempts against SMTP records. Preserve newsletter cursors. If a confirmed group can still fall after a legacy cursor, create idempotent legacy per-advisory receipts for its members with the original subscription, recipient, source, observation and source version before restoring older images. Preserve the additive metadata, grouped receipts and indexes."
   },
   "mongo_rollback_verified": false
 }

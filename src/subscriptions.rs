@@ -12,6 +12,9 @@ use mongodb::bson::{self, Bson, Document, doc};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod scrape_delivery;
+pub(crate) use scrape_delivery::match_finished_scrapes;
+
 pub(crate) const NEWSLETTER_UPDATES_ENABLED_AT: &str = "newsletter_updates_enabled_at";
 const NEWSLETTER_EMAIL_SETTINGS_PATH: &str = "newsletter_profile.email_settings";
 
@@ -1723,6 +1726,7 @@ pub(crate) struct NewsletterMatch {
     pub change: NewsletterChange,
     pub observed_at: bson::DateTime,
     pub source_version_at: Option<bson::DateTime>,
+    pub scrape_run_id: Option<String>,
 }
 
 pub(crate) struct ProfileMatchBatch {
@@ -1756,6 +1760,33 @@ fn observed_at(document: &Document) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::from_timestamp_millis(
         db::date_field(document, "observed_at")?.timestamp_millis(),
     )
+}
+
+fn newsletter_match(
+    document: Document,
+    filters: &Value,
+    updates_enabled_at: Option<bson::DateTime>,
+    scrape_run_id: Option<&str>,
+) -> Option<NewsletterMatch> {
+    let observed_at = db::date_field(&document, "observed_at")?;
+    let source = crate::reviews::document_source(&document);
+    let (change, source_version_at) = newsletter_version(&document, &source);
+    if change.is_revision() && updates_enabled_at.is_none_or(|enabled_at| observed_at <= enabled_at)
+    {
+        return None;
+    }
+    if source != "wiz" && !inventory_match(&document, filters) {
+        return None;
+    }
+    Some(NewsletterMatch {
+        source,
+        selection_id: db::id_string(&document),
+        document,
+        change,
+        observed_at,
+        source_version_at,
+        scrape_run_id: scrape_run_id.map(str::to_owned),
+    })
 }
 
 /// Return the next matching newsletter records after a delivery cursor.
@@ -1833,25 +1864,10 @@ pub(crate) async fn match_profile_after(
         }
         last_scanned_at = Some(observed.to_rfc3339());
 
-        let observed_at = bson::DateTime::from_millis(observed_millis);
-        let source = crate::reviews::document_source(&document);
-        let (change, source_version_at) = newsletter_version(&document, &source);
-        if change.is_revision()
-            && updates_enabled_at.is_none_or(|enabled_at| observed_at <= enabled_at)
-        {
+        let Some(item) = newsletter_match(document, filters, updates_enabled_at, None) else {
             continue;
-        }
-        if source != "wiz" && !inventory_match(&document, filters) {
-            continue;
-        }
-        items.push(NewsletterMatch {
-            source,
-            selection_id: db::id_string(&document),
-            document,
-            change,
-            observed_at,
-            source_version_at,
-        });
+        };
+        items.push(item);
         if items.len() >= limit && cutoff_millis.is_none() {
             cutoff_millis = Some(observed_millis);
         }

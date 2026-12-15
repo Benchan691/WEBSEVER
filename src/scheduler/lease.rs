@@ -20,7 +20,7 @@ const SMTP_TIMEOUT: Duration = Duration::from_secs(12);
 
 tokio::task_local! { static DEADLINE: Arc<Mutex<Instant>>; }
 
-fn concern() -> WriteConcern {
+pub(super) fn concern() -> WriteConcern {
     WriteConcern::builder()
         .w(Acknowledgment::Majority)
         .journal(true)

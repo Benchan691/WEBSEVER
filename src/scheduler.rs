@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::ops::AsyncFnMut;
 use tokio::time::{Duration, interval};
 
+mod combined_newsletters;
 pub(crate) mod lease;
 
 fn text(value: &Value, key: &str) -> String {
@@ -460,6 +461,41 @@ fn should_send_newsletter(item: &NewsletterMatch, receipt: Option<&Document>) ->
     }
 }
 
+async fn newsletter_receipt(
+    history: &mongodb::Collection<Document>,
+    subscription: ObjectId,
+    email: &str,
+    item: &NewsletterMatch,
+) -> Result<Option<Document>, mongodb::error::Error> {
+    let lookup = history.find_one(doc! {
+        "subscription_id": subscription, "email": email, "source_collection": &item.source,
+        "$or": [
+            {"selection_id": &item.selection_id},
+            {"members.selection_id": &item.selection_id},
+        ],
+    });
+    if !item.change.is_revision() {
+        return lookup.projection(doc! {"_id": 1}).await;
+    }
+    let Some(receipt) = lookup.sort(doc! {"sent_at": -1, "_id": -1}).await? else {
+        return Ok(None);
+    };
+    if let Ok(members) = receipt.get_array("members") {
+        let member = members
+            .iter()
+            .filter_map(Bson::as_document)
+            .find(|member| member.get_str("selection_id") == Ok(item.selection_id.as_str()));
+        return Ok(member.map(|member| {
+            let mut member = member.clone();
+            if let Ok(sent_at) = receipt.get_datetime("sent_at") {
+                member.insert("sent_at", *sent_at);
+            }
+            member
+        }));
+    }
+    Ok(Some(receipt))
+}
+
 async fn newsletters_tick(
     state: &AppState,
     sub: &Document,
@@ -558,38 +594,68 @@ async fn newsletters_tick(
     } else {
         None
     };
-    let batch = match subscriptions::match_profile_after(
-        state,
-        profile,
-        cursor_time,
-        updates_enabled_at,
-        100,
-    )
-    .await
-    {
+    let mut delivered = match combined_newsletters::recover(state, id).await {
+        Ok(recovered) => recovered,
+        Err(error) => {
+            newsletter_failure(state, id, &error).await;
+            return;
+        }
+    };
+    let grouping = combined_newsletters::enabled(state, profile);
+    let batch = if grouping {
+        subscriptions::match_finished_scrapes(state, profile, cursor_time, updates_enabled_at, 100)
+            .await
+            .map_err(|error| format!("Unable to query finished newsletter scrapes: {error}"))
+    } else {
+        subscriptions::match_profile_after(state, profile, cursor_time, updates_enabled_at, 100)
+            .await
+    };
+    let batch = match batch {
         Ok(batch) => batch,
         Err(error) => {
             newsletter_failure(state, id, &error).await;
             return;
         }
     };
+    let mut delivery_snapshot = snapshot.clone();
+    if grouping {
+        for field in ["emails", "cc", "bcc"] {
+            delivery_snapshot.insert(field, sub.get(field).cloned().unwrap_or(Bson::Null));
+        }
+        delivery_snapshot.insert(
+            "newsletter_profile.email_settings",
+            saved_profile
+                .get("email_settings")
+                .cloned()
+                .unwrap_or(Bson::Null),
+        );
+        let settings = combined_newsletters::DeliverySettings {
+            subscription_id: id,
+            owner: sub.get_object_id("managed_by_user_id").ok(),
+            snapshot: &delivery_snapshot,
+            template_config: &config,
+            email_settings: &email_settings,
+            copies: &copies,
+        };
+        match combined_newsletters::deliver(state, &settings, &batch.items, &emails, &mut send)
+            .await
+        {
+            Ok(Some(sent)) => delivered |= sent,
+            Ok(None) => return,
+            Err(error) => {
+                newsletter_failure(state, id, &error).await;
+                return;
+            }
+        }
+    }
     let history = db::collection(&state.web, "newsletter_deliveries");
-    let mut delivered = false;
     for item in batch.items {
         let revised = item.change.is_revision();
         let source = &item.source;
         let selection_id = &item.selection_id;
         let mut pending = Vec::new();
         for email in &emails {
-            let lookup = history.find_one(doc! {
-                "subscription_id":id,"email":email,"source_collection":source,"selection_id":selection_id
-            });
-            let lookup = if revised {
-                lookup.sort(doc! {"sent_at": -1, "_id": -1})
-            } else {
-                lookup.projection(doc! {"_id":1})
-            };
-            let receipt = match lookup.await {
+            let receipt = match newsletter_receipt(&history, id, email, &item).await {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     newsletter_failure(
@@ -639,8 +705,8 @@ async fn newsletters_tick(
         };
         for (email, source_version) in pending {
             let _account_changes = auth::ACCOUNT_CHANGES.read().await;
-            let delivery_filter = if revised {
-                snapshot.clone()
+            let delivery_filter = if grouping || revised {
+                delivery_snapshot.clone()
             } else {
                 doc! {"_id":id, "newsletter_profile.enabled":true}
             };
