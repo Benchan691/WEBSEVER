@@ -2,7 +2,7 @@ use super::{
     ProfileMatchBatch, newsletter_filter, newsletter_match, newsletter_publication_cutoff,
     profile_has_collection_scope, selected_provider_names,
 };
-use crate::{AppState, db};
+use crate::{AppState, db, vendor_matcher::PreparedInventory};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
@@ -28,6 +28,7 @@ pub(crate) async fn match_finished_scrapes(
     let collection = db::collection(&state.vuln, collection_name);
     let runs = db::collection(&state.vuln, &format!("{collection_name}_scrape_runs"));
     let base_filter = newsletter_filter(filters, collection_name);
+    let inventory = PreparedInventory::new(&filters["vendor_product_filter"]);
     let after = bson::DateTime::from_millis(after.timestamp_millis());
     let published_after = newsletter_publication_cutoff(profile, after);
     let mut legacy = collection
@@ -92,9 +93,13 @@ pub(crate) async fn match_finished_scrapes(
             if tracked {
                 continue;
             }
-            if let Some(item) =
-                newsletter_match(document, filters, published_after, updates_enabled_at, None)
-            {
+            if let Some(item) = newsletter_match(
+                document,
+                &inventory,
+                published_after,
+                updates_enabled_at,
+                None,
+            ) {
                 batch.items.push(item);
             }
         } else {
@@ -112,7 +117,7 @@ pub(crate) async fn match_finished_scrapes(
                 while let Some(document) = members.try_next().await? {
                     if let Some(item) = newsletter_match(
                         document,
-                        filters,
+                        &inventory,
                         published_after,
                         updates_enabled_at,
                         completed.then_some(run_id),

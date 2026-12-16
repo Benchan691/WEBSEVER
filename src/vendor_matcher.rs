@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 fn key(s: &str) -> String {
@@ -43,12 +44,48 @@ fn vendor_key(s: &str) -> String {
     tokens.join(" ")
 }
 
-fn identity(row: &Value, field: &str, aliases: &str, vendor: bool) -> Vec<String> {
+struct Phrase {
+    key: String,
+    text_needle: String,
+    cjk: bool,
+}
+
+impl Phrase {
+    fn new(key: String) -> Self {
+        let cjk = key.chars().any(|c| {
+            ('\u{3040}'..='\u{9fff}').contains(&c) || ('\u{ac00}'..='\u{d7af}').contains(&c)
+        });
+        let text_needle = if cjk {
+            key.replace(' ', "")
+        } else {
+            format!(" {key} ")
+        };
+        Self {
+            key,
+            text_needle,
+            cjk,
+        }
+    }
+
+    fn occurs_in(&self, segment: &Segment<'_>) -> bool {
+        let text = if self.cjk {
+            segment
+                .compact
+                .get_or_init(|| segment.padded.replace(' ', ""))
+        } else {
+            &segment.padded
+        };
+        text.contains(&self.text_needle)
+    }
+}
+
+fn identity(row: &Value, field: &str, aliases: &str, vendor: bool) -> Vec<Phrase> {
     std::iter::once(&row[field])
         .chain(row[aliases].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .map(|s| if vendor { vendor_key(s) } else { key(s) })
         .filter(|s| !s.is_empty())
+        .map(Phrase::new)
         .collect()
 }
 
@@ -59,7 +96,27 @@ fn str_value(v: &Value) -> &str {
     v.as_str().unwrap_or("").trim()
 }
 
-fn structured_pairs(document: &Value) -> Vec<(String, String, String)> {
+struct StructuredPair<'a> {
+    source: String,
+    vendor: &'a str,
+    product: &'a str,
+    vendor_key: String,
+    product_key: String,
+}
+
+impl<'a> StructuredPair<'a> {
+    fn new(source: String, vendor: &'a str, product: &'a str) -> Self {
+        Self {
+            source,
+            vendor,
+            product,
+            vendor_key: vendor_key(vendor),
+            product_key: key(product),
+        }
+    }
+}
+
+fn structured_pairs(document: &Value) -> Vec<StructuredPair<'_>> {
     let mut out = vec![];
     let pairs: [(&[&str], &[&str], &str); 4] = [
         (&["vendor"], &["product"], "vendor/product"),
@@ -93,7 +150,7 @@ fn structured_pairs(document: &Value) -> Vec<(String, String, String)> {
         let v = str_value(path(document, vendor));
         let p = str_value(path(document, product));
         if !v.is_empty() || !p.is_empty() {
-            out.push((source.into(), v.into(), p.into()));
+            out.push(StructuredPair::new(source.into(), v, p));
         }
     }
     let arrays: [&[&str]; 8] = [
@@ -149,10 +206,10 @@ fn structured_pairs(document: &Value) -> Vec<(String, String, String)> {
                     .unwrap_or("")
             });
             if !vendor.is_empty() || !product.is_empty() {
-                out.push((
+                out.push(StructuredPair::new(
                     format!("{}[{i}]", names.join(".")),
-                    vendor.into(),
-                    product.into(),
+                    vendor,
+                    product,
                 ));
             }
         }
@@ -160,7 +217,14 @@ fn structured_pairs(document: &Value) -> Vec<(String, String, String)> {
     out
 }
 
-fn segments(document: &Value) -> Vec<(String, String)> {
+struct Segment<'a> {
+    source: String,
+    text: &'a str,
+    padded: String,
+    compact: OnceCell<String>,
+}
+
+fn segments(document: &Value) -> Vec<Segment<'_>> {
     const PATHS: &[&[&str]] = &[
         &["affected"],
         &["affected_products"],
@@ -192,9 +256,19 @@ fn segments(document: &Value) -> Vec<(String, String)> {
         &["details", "targeted_technologies"],
         &["details", "containers", "cna", "descriptions"],
     ];
-    fn push(value: &Value, source: &str, out: &mut Vec<(String, String)>) {
+    fn push<'a>(value: &'a Value, source: &str, out: &mut Vec<Segment<'a>>) {
         match value {
-            Value::String(s) if !s.trim().is_empty() => out.push((source.into(), s.trim().into())),
+            Value::String(s) => {
+                let text = s.trim();
+                if !text.is_empty() {
+                    out.push(Segment {
+                        source: source.into(),
+                        text,
+                        padded: format!(" {} ", key(text)),
+                        compact: OnceCell::new(),
+                    });
+                }
+            }
             Value::Array(a) => {
                 for v in a {
                     push(v, source, out);
@@ -213,20 +287,6 @@ fn segments(document: &Value) -> Vec<(String, String)> {
         push(path(document, names), &names.join("."), &mut out);
     }
     out
-}
-
-fn contains(segment: &str, phrase: &str) -> bool {
-    if phrase.is_empty() {
-        return false;
-    }
-    let cjk = phrase
-        .chars()
-        .any(|c| ('\u{3040}'..='\u{9fff}').contains(&c) || ('\u{ac00}'..='\u{d7af}').contains(&c));
-    if cjk {
-        segment.replace(' ', "").contains(&phrase.replace(' ', ""))
-    } else {
-        format!(" {segment} ").contains(&format!(" {phrase} "))
-    }
 }
 
 fn known(s: &str) -> bool {
@@ -355,83 +415,153 @@ pub fn validate(filter: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn classify(document: &Value, filter: &Value) -> Option<Value> {
-    if filter["enabled"] != true {
-        return None;
+struct InventoryRow<'a> {
+    original: &'a Value,
+    number: u64,
+    vendors: Vec<Phrase>,
+    products: Vec<Phrase>,
+}
+
+impl InventoryRow<'_> {
+    fn result(&self, confidence: &str, evidence: Value) -> Value {
+        json!({
+            "confidence": confidence,
+            "matched_vendor": self.original["vendor"],
+            "matched_product": self.original["product"],
+            "row_number": self.number,
+            "evidence": evidence,
+        })
     }
-    let rows = filter["rows"].as_array()?;
-    let pairs = structured_pairs(document);
-    let segments = segments(document);
-    let complete = pairs
-        .iter()
-        .any(|(_, v, p)| known(&vendor_key(v)) && known(&key(p)));
-    for (i, row) in rows.iter().enumerate() {
-        let vk = identity(row, "vendor", "vendor_aliases", true);
-        let pk = identity(row, "product", "product_aliases", false);
-        for (source, v, p) in &pairs {
-            if vk.contains(&vendor_key(v)) && pk.contains(&key(p)) {
-                return Some(
-                    json!({"confidence":"confirmed","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"structured_pair","source":source,"vendor":v,"product":p}}),
-                );
+}
+
+pub(crate) struct PreparedInventory<'a> {
+    enabled: bool,
+    rows: Vec<InventoryRow<'a>>,
+    possible_products: HashSet<String>,
+}
+
+impl<'a> PreparedInventory<'a> {
+    pub(crate) fn new(filter: &'a Value) -> Self {
+        let enabled = filter["enabled"] == true;
+        let rows: Vec<_> = filter["rows"]
+            .as_array()
+            .filter(|_| enabled)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, row)| InventoryRow {
+                original: row,
+                number: row["row_number"].as_u64().unwrap_or((i + 2) as u64),
+                vendors: identity(row, "vendor", "vendor_aliases", true),
+                products: identity(row, "product", "product_aliases", false),
+            })
+            .collect();
+        let mut possible_products = HashSet::new();
+        if filter["include_possible_matches"] == true {
+            let mut owners: HashMap<&str, HashSet<String>> = HashMap::new();
+            for row in &rows {
+                let owner = vendor_key(str_value(&row.original["vendor"]));
+                for product in &row.products {
+                    owners
+                        .entry(&product.key)
+                        .or_default()
+                        .insert(owner.clone());
+                }
             }
+            possible_products.extend(owners.into_iter().filter_map(|(product, vendors)| {
+                (vendors.len() == 1 && distinctive(product)).then(|| product.to_owned())
+            }));
         }
-        if !complete {
-            for (source, segment) in &segments {
-                let sk = key(segment);
-                if vk.iter().any(|v| contains(&sk, v)) && pk.iter().any(|p| contains(&sk, p)) {
-                    return Some(
-                        json!({"confidence":"probable","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"fallback_segment","source":source,"text":segment}}),
-                    );
+        Self {
+            enabled,
+            rows,
+            possible_products,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn classify(&self, document: &Value) -> Option<Value> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let pairs = structured_pairs(document);
+        let complete = pairs
+            .iter()
+            .any(|pair| known(&pair.vendor_key) && known(&pair.product_key));
+        let text = if complete {
+            Vec::new()
+        } else {
+            segments(document)
+        };
+        for row in &self.rows {
+            for pair in &pairs {
+                if row
+                    .vendors
+                    .iter()
+                    .any(|vendor| vendor.key == pair.vendor_key)
+                    && row
+                        .products
+                        .iter()
+                        .any(|product| product.key == pair.product_key)
+                {
+                    return Some(row.result(
+                        "confirmed",
+                        json!({"type":"structured_pair","source":pair.source,"vendor":pair.vendor,"product":pair.product}),
+                    ));
+                }
+            }
+            for segment in &text {
+                if row.vendors.iter().any(|vendor| vendor.occurs_in(segment))
+                    && row
+                        .products
+                        .iter()
+                        .any(|product| product.occurs_in(segment))
+                {
+                    return Some(row.result(
+                        "probable",
+                        json!({"type":"fallback_segment","source":segment.source,"text":segment.text}),
+                    ));
                 }
             }
         }
-    }
-    if filter["include_possible_matches"] != true
-        || pairs.iter().any(|(_, v, _)| known(&vendor_key(v)))
-    {
-        return None;
-    }
-    let mut owners: HashMap<String, HashSet<String>> = HashMap::new();
-    let all_vendor_keys: Vec<String> = rows
-        .iter()
-        .flat_map(|row| identity(row, "vendor", "vendor_aliases", true))
-        .collect();
-    for row in rows {
-        for product in identity(row, "product", "product_aliases", false) {
-            owners
-                .entry(product)
-                .or_default()
-                .insert(vendor_key(str_value(&row["vendor"])));
+        if self.possible_products.is_empty() || pairs.iter().any(|pair| known(&pair.vendor_key)) {
+            return None;
         }
-    }
-    for (i, row) in rows.iter().enumerate() {
-        let products: Vec<String> = identity(row, "product", "product_aliases", false)
-            .into_iter()
-            .filter(|p| distinctive(p) && owners.get(p).is_some_and(|v| v.len() == 1))
-            .collect();
-        let own_vendor_keys = identity(row, "vendor", "vendor_aliases", true);
-        for (source, _, product) in &pairs {
-            if products.contains(&key(product)) {
-                return Some(
-                    json!({"confidence":"possible","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"structured_product_without_vendor","source":source,"product":product}}),
-                );
-            }
-        }
-        for (source, segment) in &segments {
-            let sk = key(segment);
-            if products.iter().any(|p| contains(&sk, p))
-                && !all_vendor_keys
+        for row in &self.rows {
+            let products = || {
+                row.products
                     .iter()
-                    .filter(|v| !own_vendor_keys.contains(v))
-                    .any(|v| contains(&sk, v))
-            {
-                return Some(
-                    json!({"confidence":"possible","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"product_without_structured_vendor","source":source,"text":segment}}),
-                );
+                    .filter(|product| self.possible_products.contains(&product.key))
+            };
+            for pair in &pairs {
+                if products().any(|product| product.key == pair.product_key) {
+                    return Some(row.result(
+                        "possible",
+                        json!({"type":"structured_product_without_vendor","source":pair.source,"product":pair.product}),
+                    ));
+                }
+            }
+            for segment in &text {
+                if products().any(|product| product.occurs_in(segment))
+                    && !self
+                        .rows
+                        .iter()
+                        .flat_map(|other| &other.vendors)
+                        .filter(|vendor| !row.vendors.iter().any(|own| own.key == vendor.key))
+                        .any(|vendor| vendor.occurs_in(segment))
+                {
+                    return Some(row.result(
+                        "possible",
+                        json!({"type":"product_without_structured_vendor","source":segment.source,"text":segment.text}),
+                    ));
+                }
             }
         }
+        None
     }
-    None
 }
 
 #[cfg(test)]
@@ -440,11 +570,12 @@ mod tests {
     #[test]
     fn same_structured_entry_is_required() {
         let filter = json!({"enabled":true,"rows":[{"vendor":"Acme","product":"Widget","vendor_aliases":[],"product_aliases":[]}]});
+        let inventory = PreparedInventory::new(&filter);
         let crossed = json!({"details":{"affected":[{"vendor":"Acme","product":"Different"},{"vendor":"Other","product":"Widget"}]}});
-        assert!(classify(&crossed, &filter).is_none());
+        assert!(inventory.classify(&crossed).is_none());
         let matched = json!({"details":{"affected":[{"vendor":"Acme, Inc.","product":"Widget"}]}});
         assert_eq!(
-            classify(&matched, &filter).unwrap()["confidence"],
+            inventory.classify(&matched).unwrap()["confidence"],
             "confirmed"
         );
     }
@@ -452,19 +583,100 @@ mod tests {
     #[test]
     fn wiz_article_and_technology_labels_supply_text_evidence() {
         let mut filter = json!({"enabled":true,"include_possible_matches":false,"rows":[{"vendor":"Acme","product":"Cloud Widget"}]});
+        let inventory = PreparedInventory::new(&filter);
         for field in ["content", "targeted_technologies"] {
             let document =
                 json!({"source":{"provider":"wiz"},"details":{field:["Acme Cloud Widget"]}});
-            let matched = classify(&document, &filter).unwrap();
+            let matched = inventory.classify(&document).unwrap();
             assert_eq!(matched["confidence"], "probable");
             assert_eq!(matched["evidence"]["source"], format!("details.{field}"));
         }
         let document = json!({"source":{"provider":"wiz"},"details":{"targeted_technologies":["Cloud Widget"]}});
-        assert!(classify(&document, &filter).is_none());
+        assert!(inventory.classify(&document).is_none());
         filter["include_possible_matches"] = json!(true);
         assert_eq!(
-            classify(&document, &filter).unwrap()["confidence"],
+            PreparedInventory::new(&filter).classify(&document).unwrap()["confidence"],
             "possible"
+        );
+    }
+
+    #[test]
+    fn prepared_inventory_preserves_alias_order_and_structured_evidence() {
+        let filter = json!({
+            "enabled": true,
+            "rows": [
+                {"vendor": "Acme", "product": "Gateway", "vendor_aliases": ["Seastar"],
+                 "product_aliases": ["Control Panel"], "row_number": 27},
+                {"vendor": "Other", "product": "Gateway"},
+            ],
+        });
+        let inventory = PreparedInventory::new(&filter);
+        let document = json!({"details":{"affected":[
+            {"vendor":"Other","product":"Gateway"},
+            {"vendor":"Seastar, Inc.","product":"Control-Panel"},
+        ]}});
+
+        assert_eq!(
+            inventory.classify(&document),
+            Some(json!({
+                "confidence":"confirmed", "matched_vendor":"Acme", "matched_product":"Gateway",
+                "row_number":27, "evidence":{"type":"structured_pair","source":"details.affected[1]",
+                "vendor":"Seastar, Inc.","product":"Control-Panel"},
+            }))
+        );
+    }
+
+    #[test]
+    fn prepared_text_matching_preserves_cjk_and_word_boundaries() {
+        let filter = json!({"enabled":true,"rows":[
+            {"vendor":"Acme","product":"Gateway"},
+            {"vendor":"聯 合","product":"網 路閘道"},
+        ]});
+        let inventory = PreparedInventory::new(&filter);
+        assert!(
+            inventory
+                .classify(&json!({"title":"Macme Gateway"}))
+                .is_none()
+        );
+        assert!(
+            inventory
+                .classify(&json!({"title":"Acme Gateways"}))
+                .is_none()
+        );
+        assert_eq!(
+            inventory.classify(&json!({"title":"   聯合網路閘道更新   "})),
+            Some(json!({
+                "confidence":"probable", "matched_vendor":"聯 合", "matched_product":"網 路閘道",
+                "row_number":3, "evidence":{"type":"fallback_segment","source":"title","text":"聯合網路閘道更新"},
+            }))
+        );
+    }
+
+    #[test]
+    fn possible_matches_require_a_unique_owner_and_no_competing_vendor() {
+        let filter = json!({"enabled":true,"include_possible_matches":true,"rows":[
+            {"vendor":"Acme Inc.","product":"Gateway","product_aliases":["Shared Console"]},
+            {"vendor":"Acme","product":"Gateway"},
+            {"vendor":"Seastar","vendor_aliases":["Sunfish"],"product":"Shared Console"},
+        ]});
+        let inventory = PreparedInventory::new(&filter);
+        for title in [
+            "Shared Console update",
+            "Sunfish Gateway issue",
+            "GatewayPro update",
+        ] {
+            assert!(
+                inventory.classify(&json!({"title":title})).is_none(),
+                "{title}"
+            );
+        }
+        assert_eq!(
+            inventory.classify(&json!({"product":"Gateway"})),
+            Some(json!({
+                "confidence":"possible", "matched_vendor":"Acme Inc.","matched_product":"Gateway",
+                "row_number":2, "evidence":{"type":"structured_product_without_vendor",
+                "source":"vendor/product","product":"Gateway"},
+            }))
         );
     }
 }
