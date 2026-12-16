@@ -91,9 +91,18 @@ async fn newsletter_failure(state: &AppState, id: ObjectId, error: &str) {
         .await;
 }
 
-async fn newsletter_success(state: &AppState, snapshot: Document, cursor: &str, delivered: bool) {
+async fn newsletter_success(
+    state: &AppState,
+    snapshot: Document,
+    cursor: &str,
+    publication_cutoff: bson::DateTime,
+    delivered: bool,
+) {
     let now = bson::DateTime::now();
     let mut set = doc! {"newsletter_profile.delivery_cursor":cursor};
+    if let Ok(cutoff) = publication_cutoff.try_to_rfc3339_string() {
+        set.insert("newsletter_profile.cve_delivery_cutoff", cutoff);
+    }
     if delivered {
         set.insert("newsletter_profile.last_success_at", now);
     }
@@ -440,13 +449,7 @@ fn newsletter_source_version(receipt: &Document) -> Option<bson::DateTime> {
     db::date_field(receipt, "source_version_at").or_else(|| db::date_field(receipt, "sent_at"))
 }
 
-fn should_send_newsletter(item: &NewsletterMatch, receipt: Option<&Document>) -> bool {
-    if !item.change.is_revision() {
-        return receipt.is_none();
-    }
-    let Some(receipt) = receipt else {
-        return false;
-    };
+fn should_send_newsletter_revision(item: &NewsletterMatch, receipt: &Document) -> bool {
     let previous_observation =
         db::date_field(receipt, "news_observed_at").or_else(|| db::date_field(receipt, "sent_at"));
     if !previous_observation.is_some_and(|date| item.observed_at > date) {
@@ -474,7 +477,7 @@ async fn newsletter_receipt(
             {"members.selection_id": &item.selection_id},
         ],
     });
-    if !item.change.is_revision() {
+    if !item.revision_delivery_allowed {
         return lookup.projection(doc! {"_id": 1}).await;
     }
     let Some(receipt) = lookup.sort(doc! {"sent_at": -1, "_id": -1}).await? else {
@@ -494,6 +497,56 @@ async fn newsletter_receipt(
         }));
     }
     Ok(Some(receipt))
+}
+
+struct NewsletterDelivery {
+    change: NewsletterChange,
+    source_version_at: Option<bson::DateTime>,
+}
+
+async fn newsletter_delivery_due(
+    history: &mongodb::Collection<Document>,
+    subscription: ObjectId,
+    email: &str,
+    item: &NewsletterMatch,
+) -> Result<Option<NewsletterDelivery>, mongodb::error::Error> {
+    let receipt = newsletter_receipt(history, subscription, email, item).await?;
+    let change = match receipt.as_ref() {
+        Some(receipt)
+            if item.revision_delivery_allowed && should_send_newsletter_revision(item, receipt) =>
+        {
+            item.change
+        }
+        None if item.first_delivery_allowed => {
+            if item.change.is_revision() {
+                // Allow a retry of the initial observation for recipients still due.
+                // An older delivery means this record is already a revision for this subscription.
+                let earlier = doc! {"$lt": item.observed_at};
+                let previously_sent = history
+                    .find_one(doc! {
+                        "subscription_id": subscription, "source_collection": &item.source,
+                        "$or": [
+                            {"selection_id": &item.selection_id, "news_observed_at": &earlier},
+                            {"selection_id": &item.selection_id, "news_observed_at":Bson::Null,"sent_at": &earlier},
+                            {"members": {"$elemMatch": {"selection_id": &item.selection_id, "news_observed_at": &earlier}}},
+                        ],
+                    })
+                    .projection(doc! {"_id":1})
+                    .await?;
+                if previously_sent.is_some() {
+                    return Ok(None);
+                }
+            }
+            NewsletterChange::New
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(NewsletterDelivery {
+        change,
+        source_version_at: item
+            .source_version_at
+            .max(receipt.as_ref().and_then(newsletter_source_version)),
+    }))
 }
 
 async fn newsletters_tick(
@@ -521,6 +574,7 @@ async fn newsletters_tick(
     let mut snapshot = doc! {"_id":id, "newsletter_profile.enabled":true};
     for field in [
         "delivery_cursor",
+        "cve_delivery_cutoff",
         "filters_hash",
         "filters",
         "send_updated_news",
@@ -545,23 +599,17 @@ async fn newsletters_tick(
     // restarts at now and the historical backlog is intentionally skipped.
     let filters_hash =
         text_hash(&json!({"enabled":profile["enabled"],"filters":profile["filters"]}));
-    if profile["filters_hash"].as_str().unwrap_or("") != filters_hash {
-        let now = chrono::Utc::now().to_rfc3339();
-        let _ = subscription_rows
-            .update_one(
-                snapshot,
-                doc! {"$set":{"newsletter_profile.delivery_cursor":now,"newsletter_profile.filters_hash":filters_hash}},
-            )
-            .await;
-        return;
-    }
     let cursor = profile["delivery_cursor"].as_str().unwrap_or("");
-    if cursor.is_empty() {
+    if cursor.is_empty() || profile["filters_hash"].as_str().unwrap_or("") != filters_hash {
         let now = chrono::Utc::now().to_rfc3339();
         let _ = subscription_rows
             .update_one(
                 snapshot,
-                doc! {"$set":{"newsletter_profile.delivery_cursor":now}},
+                doc! {"$set":{
+                    "newsletter_profile.delivery_cursor": &now,
+                    "newsletter_profile.cve_delivery_cutoff": &now,
+                    "newsletter_profile.filters_hash": filters_hash,
+                }},
             )
             .await;
         return;
@@ -590,6 +638,11 @@ async fn newsletters_tick(
         newsletter_failure(state, id, "Newsletter delivery cursor is invalid.").await;
         return;
     };
+    // Preserve the publication cutoff when another source advances the delivery cursor.
+    let publication_cutoff = subscriptions::newsletter_publication_cutoff(
+        profile,
+        bson::DateTime::from_millis(cursor_time.timestamp_millis()),
+    );
     let updates_enabled_at = if db::bool_field(saved_profile, "send_updated_news") {
         db::date_field(sub, NEWSLETTER_UPDATES_ENABLED_AT)
     } else {
@@ -621,18 +674,16 @@ async fn newsletters_tick(
         }
     };
     let mut delivery_snapshot = snapshot.clone();
-    if uses_scrape_completion {
-        for field in ["emails", "cc", "bcc"] {
-            delivery_snapshot.insert(field, sub.get(field).cloned().unwrap_or(Bson::Null));
-        }
-        delivery_snapshot.insert(
-            "newsletter_profile.email_settings",
-            saved_profile
-                .get("email_settings")
-                .cloned()
-                .unwrap_or(Bson::Null),
-        );
+    for field in ["emails", "cc", "bcc"] {
+        delivery_snapshot.insert(field, sub.get(field).cloned().unwrap_or(Bson::Null));
     }
+    delivery_snapshot.insert(
+        "newsletter_profile.email_settings",
+        saved_profile
+            .get("email_settings")
+            .cloned()
+            .unwrap_or(Bson::Null),
+    );
     if grouping {
         let settings = combined_newsletters::DeliverySettings {
             subscription_id: id,
@@ -655,13 +706,13 @@ async fn newsletters_tick(
     }
     let history = db::collection(&state.web, "newsletter_deliveries");
     for item in batch.items {
-        let revised = item.change.is_revision();
         let source = &item.source;
         let selection_id = &item.selection_id;
         let mut pending = Vec::new();
         for email in &emails {
-            let receipt = match newsletter_receipt(&history, id, email, &item).await {
-                Ok(receipt) => receipt,
+            match newsletter_delivery_due(&history, id, email, &item).await {
+                Ok(Some(delivery)) => pending.push((email, delivery)),
+                Ok(None) => {}
                 Err(error) => {
                     newsletter_failure(
                         state,
@@ -671,12 +722,6 @@ async fn newsletters_tick(
                     .await;
                     return;
                 }
-            };
-            if should_send_newsletter(&item, receipt.as_ref()) {
-                let source_version = item
-                    .source_version_at
-                    .max(receipt.as_ref().and_then(newsletter_source_version));
-                pending.push((email, source_version));
             }
         }
         if pending.is_empty() {
@@ -703,20 +748,17 @@ async fn newsletters_tick(
         let subject = newsletter["subject"]
             .as_str()
             .unwrap_or("Security newsletter");
-        let subject = if revised {
-            format!("[Updated] {subject}")
-        } else {
-            subject.to_owned()
-        };
-        for (email, source_version) in pending {
+        for (
+            email,
+            NewsletterDelivery {
+                change,
+                source_version_at,
+            },
+        ) in pending
+        {
             let _account_changes = auth::ACCOUNT_CHANGES.read().await;
-            let delivery_filter = if uses_scrape_completion || revised {
-                delivery_snapshot.clone()
-            } else {
-                doc! {"_id":id, "newsletter_profile.enabled":true}
-            };
             match subscription_rows
-                .find_one(delivery_filter)
+                .find_one(delivery_snapshot.clone())
                 .projection(doc! {"_id": 1})
                 .await
             {
@@ -732,12 +774,18 @@ async fn newsletters_tick(
                     return;
                 }
             }
-            let revision = match item.change {
+            let revised = change.is_revision();
+            let subject = if revised {
+                format!("[Updated] {subject}")
+            } else {
+                subject.to_owned()
+            };
+            let revision = match change {
                 NewsletterChange::New => None,
                 NewsletterChange::RevisedAt(date) => Some(date.timestamp_millis()),
                 NewsletterChange::RevisedWithoutDate => Some(item.observed_at.timestamp_millis()),
             };
-            let delivery = json!([
+            let delivery_key = json!([
                 "newsletter",
                 id.to_hex(),
                 source,
@@ -747,7 +795,7 @@ async fn newsletters_tick(
             ]);
             if let Err(error) = lease::delivery(
                 state,
-                delivery,
+                delivery_key,
                 send(state, email, &copies, &subject, &html),
             )
             .await
@@ -755,15 +803,15 @@ async fn newsletters_tick(
                 newsletter_failure(state, id, &error).await;
                 return;
             }
-            let mut delivery = doc! {"subscription_id":id,"email":email,"source_provider":source,"source_collection":source,"selection_id":selection_id,"title":newsletter["title"].as_str().unwrap_or(""),"subject":&subject,"database":&state.cfg.vulnerabilities_database,"sent_at":bson::DateTime::now(),
+            let mut receipt = doc! {"subscription_id":id,"email":email,"source_provider":source,"source_collection":source,"selection_id":selection_id,"title":newsletter["title"].as_str().unwrap_or(""),"subject":&subject,"database":&state.cfg.vulnerabilities_database,"sent_at":bson::DateTime::now(),
             "news_observed_at": item.observed_at, "is_update": revised};
-            if let Some(version) = source_version {
-                delivery.insert("source_version_at", version);
+            if let Some(version) = source_version_at {
+                receipt.insert("source_version_at", version);
             }
             if let Ok(owner) = sub.get_object_id("managed_by_user_id") {
-                delivery.insert("managed_by_user_id", owner);
+                receipt.insert("managed_by_user_id", owner);
             }
-            if let Err(error) = history.insert_one(delivery).await {
+            if let Err(error) = history.insert_one(receipt).await {
                 newsletter_failure(
                     state,
                     id,
@@ -776,7 +824,7 @@ async fn newsletters_tick(
         }
     }
     if let Some(cursor) = batch.last_scanned_at {
-        newsletter_success(state, snapshot, &cursor, delivered).await;
+        newsletter_success(state, snapshot, &cursor, publication_cutoff, delivered).await;
     }
 }
 async fn tick(state: &AppState) {
@@ -1095,6 +1143,147 @@ mod newsletter_delivery_tests {
 
     #[tokio::test]
     #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for a disposable database"]
+    async fn first_delivery_survives_source_revision_metadata() {
+        use std::collections::BTreeSet;
+
+        let mut state = test_state().await;
+        state.cfg.file = json!({"newsletter":{"cve_grouping_enabled":true}});
+        let subscriptions = db::collection(&state.web, "sub_account");
+        let news = db::collection(&state.vuln, "news");
+        let runs = db::collection(&state.vuln, "news_scrape_runs");
+        let history = db::collection(&state.web, "newsletter_deliveries");
+        let providers = ["nvd", "cve", "github_advisory", "qianxin", "hkcert"];
+        let mut expected_critical = BTreeSet::new();
+        let mut unrated = Vec::new();
+
+        for (index, provider) in providers.iter().copied().enumerate() {
+            let run = format!("{provider}-first-delivery-fixture");
+            runs.insert_one(
+                doc! {"_id":&run,"provider":provider,"status":"completed","finished_at":date(7)},
+            )
+            .await
+            .unwrap();
+            let marker = (provider == "cve").then_some("updated");
+            for (number, severity, published, marker) in [
+                (1, Some("Critical"), Some(4), marker),
+                (2, Some("Critical"), Some(3), marker),
+                (3, Some("Critical"), Some(1), marker),
+                (4, Some("Critical"), Some(4), Some("updated")),
+                (5, Some("High"), Some(4), marker),
+                (6, None, Some(4), marker),
+                (7, Some("Critical"), None, Some("updated")),
+            ] {
+                let code = format!("CVE-2026-91{index}{number:02}");
+                let selection_id = format!("{provider}:{code}");
+                let mut row = advisory(&selection_id, provider, 6);
+                row.insert("code", &code);
+                if let Some(day) = published {
+                    row.insert("published_at", date(day));
+                }
+                row.insert(
+                    "updated_at",
+                    bson::DateTime::from_millis(
+                        date(published.unwrap_or(5)).timestamp_millis() + 120,
+                    ),
+                );
+                row.insert(
+                    "details",
+                    doc! {
+                        "description":"An Acme Gateway advisory.",
+                        "affected_products":["cpe:2.3:a:acme:gateway:1.0:*:*:*:*:*:*:*"],
+                        "scrape_run_id":&run,
+                    },
+                );
+                if let Some(severity) = severity {
+                    row.insert("severity", severity);
+                } else {
+                    row.remove("severity");
+                }
+                if let Some(marker) = marker {
+                    row.insert("change_type", marker);
+                }
+                match number {
+                    1 | 2 | 4 => {
+                        expected_critical.insert(selection_id);
+                    }
+                    6 => unrated.push(selection_id),
+                    _ => {}
+                }
+                news.insert_one(row).await.unwrap();
+            }
+        }
+
+        for (with_inventory, include_unknown) in [(false, false), (true, false), (true, true)] {
+            let mut sub = subscription(&[FIRST], 3);
+            let id = sub.get_object_id("_id").unwrap();
+            let mut filters = json!({"sources":providers,"status":["Critical"],"include_unknown":include_unknown});
+            if with_inventory {
+                filters["vendor_product_filter"] =
+                    json!({"enabled":true,"rows":[{"vendor":"Acme","product":"Gateway"}]});
+            }
+            let profile = sub.get_document_mut("newsletter_profile").unwrap();
+            profile.insert("filters", db::json_doc(&filters).unwrap());
+            profile.insert(
+                "filters_hash",
+                text_hash(&json!({"enabled":true,"filters":filters})),
+            );
+            profile.insert(
+                "cve_delivery_cutoff",
+                date(2).try_to_rfc3339_string().unwrap(),
+            );
+            subscriptions.insert_one(&sub).await.unwrap();
+
+            let mut sent = 0;
+            newsletters_tick(&state, &sub, async |_, _, _, subject, html| {
+                assert!(!subject.starts_with("[Updated]"));
+                assert!(!html.is_empty());
+                sent += 1;
+                Ok(())
+            })
+            .await;
+            let mut expected = expected_critical.clone();
+            if include_unknown {
+                expected.extend(unrated.iter().cloned());
+            }
+            let delivered = history
+                .distinct(
+                    "selection_id",
+                    doc! {"subscription_id":id,"is_update":false},
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                delivered, expected,
+                "product list: {with_inventory}, include unknown: {include_unknown}"
+            );
+            assert_eq!(sent, expected.len());
+
+            let saved = subscriptions
+                .find_one(doc! {"_id":id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cursor(&saved), date(if with_inventory { 7 } else { 6 }));
+            assert_eq!(
+                db::date_field(
+                    saved.get_document("newsletter_profile").unwrap(),
+                    "cve_delivery_cutoff"
+                ),
+                Some(date(2)),
+            );
+            newsletters_tick(&state, &saved, async |_, _, _, _, _| {
+                panic!("already delivered advisory was sent again")
+            })
+            .await;
+        }
+        state.web.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for a disposable database"]
     async fn opted_in_newsletter_retries_revisions_by_recipient_and_source_version() {
         let state = test_state().await;
         let subscriptions = db::collection(&state.web, "sub_account");
@@ -1112,7 +1301,7 @@ mod newsletter_delivery_tests {
         let mut early = advisory("nvd:early", "nvd", 4);
         early.insert("updated_at", date(3));
         let mut revised = advisory("nvd:revised", "nvd", 6);
-        revised.insert("published_at", date(1));
+        revised.insert("published_at", date(3));
         revised.insert("updated_at", date(5));
         let mut marked = advisory("cve:marked", "cve", 7);
         marked.insert("change_type", "updated");
@@ -1122,8 +1311,8 @@ mod newsletter_delivery_tests {
         history
             .insert_many([
                 receipt(id, FIRST, "nvd", "nvd:early", 2),
-                receipt(id, FIRST, "nvd", "nvd:revised", 2),
-                receipt(id, SECOND, "nvd", "nvd:revised", 2),
+                receipt(id, FIRST, "nvd", "nvd:revised", 4),
+                receipt(id, SECOND, "nvd", "nvd:revised", 4),
                 receipt(id, NEW_RECIPIENT, "cve", "nvd:revised", 2),
                 receipt(ObjectId::new(), NEW_RECIPIENT, "nvd", "nvd:revised", 2),
                 receipt(id, SECOND, "cve", "cve:marked", 2),

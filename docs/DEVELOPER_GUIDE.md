@@ -725,11 +725,11 @@ flowchart TD
     History --> Advance[Advance cursor after successful batch processing]
 ```
 
-The scope hash covers `enabled` and the full saved filter object. On the next enabled tick after a scope change, the cursor is set to that tick's current time and no backlog is sent. This is a tick-time reset, not an immediate write when the user saves. Changing only recipients does not change this hash.
+The scope hash covers `enabled` and the full saved filter object. On the next enabled tick after a scope change, the cursor and publication cutoff are set to that tick's current time and no backlog is sent. The cutoff is retained as the scan cursor advances. For legacy subscriptions without a cutoff, the existing cursor is used. This is a tick-time reset, not an immediate write when the user saves. Changing only recipients does not change this hash.
 
 Newsletter matching snapshots a high-watermark observation time, queries `(cursor, high_watermark]`, and scans oldest first. For subscriptions that include Wiz, new Wiz incidents in that range are eligible for delivery. The target batch is 100 matching records, but all records sharing the final timestamp are included before stopping to avoid losing timestamp ties. An exhausted filtered scan can advance to the snapshot watermark even when no advisory matches.
 
-`send_updated_news` is off by default, including for legacy subscriptions. Explicit source change markers take precedence. The scheduler also detects revisions by comparing source timestamps and treats NVD or CVE records with an update date and no publication date as revisions. It skips disabled or pre-opt-in revisions before counting matches. Changing this option keeps the newsletter cursor and filter hash.
+`send_updated_news` is off by default, including for legacy subscriptions. An explicit `new` marker takes precedence. The scheduler also detects revisions from source timestamps and treats NVD or CVE records with an update date and no publication date as revisions. For every source, a record marked or inferred as revised can still receive its first delivery if it was published after the subscription scope began and no earlier delivery exists for that subscription. A record without a publication date cannot qualify for that first-delivery exception. Later revisions require the setting to be enabled before the new observation. Changing this option keeps the newsletter cursor and filter hash.
 
 For each matching record and To recipient, the duplicate check uses:
 
@@ -737,7 +737,7 @@ For each matching record and To recipient, the duplicate check uses:
 subscription_id + email + source_collection + selection_id
 ```
 
-First deliveries require no matching receipt. An opted-in revision requires a prior receipt and a later observation. A dated revision must also advance the recorded source version. Legacy receipts use `sent_at` for missing version or observation dates. Successful submissions record `news_observed_at`, `source_version_at` when available, and `is_update`. Revision subjects begin with `[Updated]`, and each successful resend counts toward monthly statistics. New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
+First deliveries require no matching receipt and use the ordinary subject even if the source already marked the record as updated. A subscription with an earlier delivery of the same advisory cannot treat a later revision as a first delivery for a newly added recipient. An opted-in revision requires a prior receipt for that To recipient and a later observation. A dated revision must also advance the recorded source version. Legacy receipts use `sent_at` for missing version or observation dates. Successful submissions record `news_observed_at`, `source_version_at` when available, and `is_update`. Individual revision subjects begin with `[Updated]`, and each successful resend counts toward monthly statistics. In combined emails, updated rows are marked and the subject gets the prefix only when every member is a revision. New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
 
 ### 10.4 Failure and recovery semantics
 

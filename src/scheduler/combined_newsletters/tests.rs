@@ -1,6 +1,8 @@
 use super::*;
 use crate::reviews::search_tests::test_state;
-use crate::scheduler::{newsletter_receipt, newsletters_tick, text_hash, tick};
+use crate::scheduler::{
+    newsletter_receipt, newsletter_source_version, newsletters_tick, text_hash, tick,
+};
 use crate::subscriptions::NewsletterChange;
 use axum::{Json, Router, routing::post};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +35,8 @@ fn advisory(number: usize, source: &str, run: &str, keys: &[&str]) -> Newsletter
         selection_id,
         document,
         change: NewsletterChange::New,
+        first_delivery_allowed: true,
+        revision_delivery_allowed: false,
         observed_at: date(2),
         source_version_at: Some(date(2)),
         scrape_run_id: Some(run.to_owned()),
@@ -338,12 +342,20 @@ async fn grouping_counts_only_due_items_and_recovers_an_accepted_email() {
     let mut revision = advisory(0, "nvd", "next-run", &["id:bulletin"]);
     revision.observed_at = date(5);
     revision.change = NewsletterChange::RevisedAt(date(5));
+    revision.revision_delivery_allowed = true;
     let prior = newsletter_receipt(&history, id, first, &revision)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(newsletter_source_version(&prior), Some(date(2)));
-    assert!(should_send_newsletter(&revision, Some(&prior)));
+    assert_eq!(
+        newsletter_delivery_due(&history, id, first, &revision)
+            .await
+            .unwrap()
+            .unwrap()
+            .change,
+        NewsletterChange::RevisedAt(date(5)),
+    );
     newsletters_tick(&state, &sub, async |_, _, _, _, _| {
         panic!("Re-running an accepted delivery must never send again")
     })

@@ -1742,6 +1742,8 @@ pub(crate) struct NewsletterMatch {
     pub selection_id: String,
     pub document: Document,
     pub change: NewsletterChange,
+    pub first_delivery_allowed: bool,
+    pub revision_delivery_allowed: bool,
     pub observed_at: bson::DateTime,
     pub source_version_at: Option<bson::DateTime>,
     pub scrape_run_id: Option<String>,
@@ -1780,17 +1782,34 @@ fn observed_at(document: &Document) -> Option<chrono::DateTime<chrono::Utc>> {
     )
 }
 
+pub(crate) fn newsletter_publication_cutoff(
+    profile: &Value,
+    cursor: bson::DateTime,
+) -> bson::DateTime {
+    profile["cve_delivery_cutoff"]
+        .as_str()
+        .and_then(|date| bson::DateTime::parse_rfc3339_str(date).ok())
+        .filter(|cutoff| *cutoff <= cursor)
+        .unwrap_or(cursor)
+}
+
 fn newsletter_match(
     document: Document,
     filters: &Value,
+    published_after: bson::DateTime,
     updates_enabled_at: Option<bson::DateTime>,
     scrape_run_id: Option<&str>,
 ) -> Option<NewsletterMatch> {
     let observed_at = db::date_field(&document, "observed_at")?;
     let source = crate::reviews::document_source(&document);
     let (change, source_version_at) = newsletter_version(&document, &source);
-    if change.is_revision() && updates_enabled_at.is_none_or(|enabled_at| observed_at <= enabled_at)
-    {
+    // A feed can revise an advisory before the subscription sees its first copy.
+    let first_delivery_allowed = !change.is_revision()
+        || db::date_field(&document, "published_at")
+            .is_some_and(|date| date > published_after && date <= observed_at);
+    let revision_delivery_allowed = change.is_revision()
+        && updates_enabled_at.is_some_and(|enabled_at| observed_at > enabled_at);
+    if !first_delivery_allowed && !revision_delivery_allowed {
         return None;
     }
     if source != "wiz" && !inventory_match(&document, filters) {
@@ -1801,6 +1820,8 @@ fn newsletter_match(
         selection_id: db::id_string(&document),
         document,
         change,
+        first_delivery_allowed,
+        revision_delivery_allowed,
         observed_at,
         source_version_at,
         scrape_run_id: scrape_run_id.map(str::to_owned),
@@ -1829,11 +1850,11 @@ pub(crate) async fn match_profile_after(
     }
 
     let collection = db::collection(&state.vuln, &state.cfg.vulnerabilities_collection);
+    let after = bson::DateTime::from_millis(after.timestamp_millis());
+    let published_after = newsletter_publication_cutoff(profile, after);
     let high_watermark = collection
         .find_one(doc! {
-            "observed_at": {
-                "$gt": bson::DateTime::from_millis(after.timestamp_millis())
-            }
+            "observed_at": {"$gt": after}
         })
         .sort(doc! {"observed_at": -1, "_id": -1})
         .await
@@ -1850,7 +1871,7 @@ pub(crate) async fn match_profile_after(
     let base_filter = newsletter_filter(filters, &state.cfg.vulnerabilities_collection);
     let after_filter = doc! {
         "observed_at": {
-            "$gt": bson::DateTime::from_millis(after.timestamp_millis()),
+            "$gt": after,
             "$lte": bson::DateTime::from_millis(high_watermark.timestamp_millis()),
         }
     };
@@ -1882,7 +1903,9 @@ pub(crate) async fn match_profile_after(
         }
         last_scanned_at = Some(observed.to_rfc3339());
 
-        let Some(item) = newsletter_match(document, filters, updates_enabled_at, None) else {
+        let Some(item) =
+            newsletter_match(document, filters, published_after, updates_enabled_at, None)
+        else {
             continue;
         };
         items.push(item);

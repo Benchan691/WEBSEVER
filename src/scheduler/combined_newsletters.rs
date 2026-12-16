@@ -1,4 +1,4 @@
-use super::{lease, newsletter_receipt, newsletter_source_version, should_send_newsletter};
+use super::{lease, newsletter_delivery_due};
 use crate::subscriptions::NewsletterMatch;
 use crate::{
     AppState, auth, db, mail, newsletter_normalizer, newsletters, reports, source_categories,
@@ -31,6 +31,7 @@ static CVE: LazyLock<Regex> =
 
 struct Candidate<'a> {
     item: &'a NewsletterMatch,
+    change: crate::subscriptions::NewsletterChange,
     source_version: Option<bson::DateTime>,
     bulletin_keys: Vec<&'a str>,
     cves: BTreeSet<String>,
@@ -68,6 +69,7 @@ impl<'a> Candidate<'a> {
         }
         Some(Self {
             item,
+            change: item.change,
             source_version: item.source_version_at,
             bulletin_keys,
             cves,
@@ -217,7 +219,7 @@ async fn render_group(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(", ");
-            if candidate.item.change.is_revision() {
+            if candidate.change.is_revision() {
                 ids.push_str(" (updated)");
             }
             vec![
@@ -291,7 +293,7 @@ async fn render_group(
     newsletter["collection"] = json!(source);
     newsletter["publisher"] = json!(source_categories::display_name(source));
     let subject = newsletter_normalizer::email_subject(&title, source, config, settings);
-    let subject = if members.iter().all(|row| row.item.change.is_revision()) {
+    let subject = if members.iter().all(|row| row.change.is_revision()) {
         format!("[Updated] {subject}")
     } else {
         subject
@@ -322,7 +324,7 @@ fn member_receipts(members: &[&Candidate<'_>]) -> Vec<Document> {
             let mut receipt = doc! {
                 "selection_id": &item.selection_id,
                 "news_observed_at": item.observed_at,
-                "is_update": item.change.is_revision(),
+                "is_update": member.change.is_revision(),
             };
             if let Some(version) = member.source_version {
                 receipt.insert("source_version_at", version);
@@ -513,13 +515,15 @@ pub(super) async fn deliver(
             let Some(mut candidate) = Candidate::from_item(item) else {
                 continue;
             };
-            let previous = newsletter_receipt(&history, delivery.subscription_id, email, item)
-                .await
-                .map_err(|error| format!("Unable to read newsletter delivery history: {error}"))?;
-            if should_send_newsletter(item, previous.as_ref()) {
-                candidate.source_version = item
-                    .source_version_at
-                    .max(previous.as_ref().and_then(newsletter_source_version));
+            if let Some(due) =
+                newsletter_delivery_due(&history, delivery.subscription_id, email, item)
+                    .await
+                    .map_err(|error| {
+                        format!("Unable to read newsletter delivery history: {error}")
+                    })?
+            {
+                candidate.change = due.change;
+                candidate.source_version = due.source_version_at;
                 pending.push(candidate);
             }
         }
@@ -551,7 +555,11 @@ pub(super) async fn deliver(
                 .await
                 .map_err(|error| error.to_string())?;
             if attempt.is_none() {
-                let cache_key = group.to_string();
+                let revisions = members
+                    .iter()
+                    .map(|member| member.change.is_revision())
+                    .collect::<Vec<_>>();
+                let cache_key = json!([group, revisions]).to_string();
                 if !rendered.contains_key(&cache_key) {
                     let result = render_group(
                         state,
@@ -578,7 +586,7 @@ pub(super) async fn deliver(
                     "scrape_run_id": item.scrape_run_id.as_deref(),
                     "title": &payload.title, "subject": &payload.subject,
                     "database": &state.cfg.vulnerabilities_database,
-                    "is_update": members.iter().all(|candidate| candidate.item.change.is_revision()),
+                    "is_update": members.iter().all(|candidate| candidate.change.is_revision()),
                     "members": member_receipts(&members),
                 };
                 if let Some(owner) = delivery.owner {

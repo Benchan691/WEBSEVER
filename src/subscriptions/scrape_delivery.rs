@@ -1,6 +1,6 @@
 use super::{
-    ProfileMatchBatch, newsletter_filter, newsletter_match, profile_has_collection_scope,
-    selected_provider_names,
+    ProfileMatchBatch, newsletter_filter, newsletter_match, newsletter_publication_cutoff,
+    profile_has_collection_scope, selected_provider_names,
 };
 use crate::{AppState, db};
 use chrono::{DateTime, Utc};
@@ -29,6 +29,7 @@ pub(crate) async fn match_finished_scrapes(
     let runs = db::collection(&state.vuln, &format!("{collection_name}_scrape_runs"));
     let base_filter = newsletter_filter(filters, collection_name);
     let after = bson::DateTime::from_millis(after.timestamp_millis());
+    let published_after = newsletter_publication_cutoff(profile, after);
     let mut legacy = collection
         .find(doc! { "$and": [base_filter.clone(), doc! {
             "observed_at": {"$gt": after},
@@ -91,7 +92,9 @@ pub(crate) async fn match_finished_scrapes(
             if tracked {
                 continue;
             }
-            if let Some(item) = newsletter_match(document, filters, updates_enabled_at, None) {
+            if let Some(item) =
+                newsletter_match(document, filters, published_after, updates_enabled_at, None)
+            {
                 batch.items.push(item);
             }
         } else {
@@ -110,6 +113,7 @@ pub(crate) async fn match_finished_scrapes(
                     if let Some(item) = newsletter_match(
                         document,
                         filters,
+                        published_after,
                         updates_enabled_at,
                         completed.then_some(run_id),
                     ) {
