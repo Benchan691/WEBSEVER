@@ -772,15 +772,40 @@ async fn llama_json(state: &AppState, prompt: &str, compact: bool) -> Result<Val
 pub(crate) async fn llama_json_with_schema(
     state: &AppState,
     prompt: &str,
-    schema: Value,
+    schema: &Value,
+    max_tokens: u32,
 ) -> Result<Value, String> {
-    llama_json_request(
-        state,
-        prompt,
-        Some(json!({"type":"json_object","schema":schema})),
-        512,
-    )
-    .await
+    llama_json_request(state, prompt, Some(llama_schema_format(schema)), max_tokens).await
+}
+
+fn llama_messages(prompt: &str) -> Value {
+    json!([
+        {"role":"system","content":"Return only valid JSON. Do not include markdown."},
+        {"role":"user","content":prompt},
+    ])
+}
+
+fn llama_schema_format(schema: &Value) -> Value {
+    json!({"type":"json_object","schema":schema})
+}
+
+pub(crate) fn llama_schema_input(prompt: &str, schema: &Value) -> String {
+    json!({"messages":llama_messages(prompt),"response_format":llama_schema_format(schema)})
+        .to_string()
+}
+
+pub(crate) fn llama_base_url(state: &AppState) -> String {
+    state
+        .cfg
+        .value(
+            "ENRICHED_LLM_BASE_URL",
+            "/enriched/llm_base_url",
+            json!("http://localhost:9000/v1"),
+        )
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 async fn llama_json_request(
@@ -789,19 +814,11 @@ async fn llama_json_request(
     response_format: Option<Value>,
     max_tokens: u32,
 ) -> Result<Value, String> {
-    let base = state.cfg.value(
-        "ENRICHED_LLM_BASE_URL",
-        "/enriched/llm_base_url",
-        json!("http://localhost:9000/v1"),
-    );
     let model = state
         .cfg
         .value("ENRICHED_LLM_MODEL", "/enriched/llm_model", json!(""));
-    let url = format!(
-        "{}/chat/completions",
-        base.as_str().unwrap_or("").trim_end_matches('/')
-    );
-    let mut payload = json!({"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Do not include markdown."},{"role":"user","content":prompt}],"temperature":0.1,"max_tokens":max_tokens});
+    let url = format!("{}/chat/completions", llama_base_url(state));
+    let mut payload = json!({"model":model,"messages":llama_messages(prompt),"temperature":0.1,"max_tokens":max_tokens});
     if let Some(format) = response_format {
         payload["chat_template_kwargs"] = json!({"enable_thinking":false});
         payload["response_format"] = format;

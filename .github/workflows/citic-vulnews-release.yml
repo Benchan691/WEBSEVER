@@ -38,6 +38,7 @@ jobs:
       - name: Verify updater and web tests
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy/citic-vulnews/update
+          node --test deploy/citic-vulnews/test_newsletter_indexes.js
           cargo test --locked
       - name: Package release artifacts
         env:

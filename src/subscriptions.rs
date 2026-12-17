@@ -1729,6 +1729,11 @@ impl NewsletterChange {
     }
 }
 
+pub(crate) struct NewsletterProductMatch {
+    pub row_index: usize,
+    pub product: String,
+}
+
 pub(crate) struct NewsletterMatch {
     pub source: String,
     pub selection_id: String,
@@ -1739,6 +1744,7 @@ pub(crate) struct NewsletterMatch {
     pub observed_at: bson::DateTime,
     pub source_version_at: Option<bson::DateTime>,
     pub scrape_run_id: Option<String>,
+    pub product_match: Option<NewsletterProductMatch>,
 }
 
 pub(crate) struct ProfileMatchBatch {
@@ -1804,12 +1810,18 @@ fn newsletter_match(
     if !first_delivery_allowed && !revision_delivery_allowed {
         return None;
     }
-    if source != "wiz"
-        && inventory.enabled()
-        && inventory.classify(&db::bson_json(&document)).is_none()
-    {
-        return None;
-    }
+    let product_match = if source != "wiz" && inventory.enabled() {
+        let (row_index, evidence) = inventory.classify_with_row(&db::bson_json(&document))?;
+        Some(NewsletterProductMatch {
+            row_index,
+            product: evidence["matched_product"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        })
+    } else {
+        None
+    };
     Some(NewsletterMatch {
         source,
         selection_id: db::id_string(&document),
@@ -1820,6 +1832,7 @@ fn newsletter_match(
         observed_at,
         source_version_at,
         scrape_run_id: scrape_run_id.map(str::to_owned),
+        product_match,
     })
 }
 

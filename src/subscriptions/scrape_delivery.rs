@@ -113,7 +113,7 @@ pub(crate) async fn match_finished_scrapes(
                     }] })
                     .sort(doc! {"observed_at": 1, "_id": 1})
                     .await?;
-                // The size limit applies between runs, so a bulletin cannot straddle ticks.
+                // Keep all pages of a run in the same delivery batch.
                 while let Some(document) = members.try_next().await? {
                     if let Some(item) = newsletter_match(
                         document,

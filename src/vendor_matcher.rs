@@ -416,6 +416,7 @@ pub fn validate(filter: &Value) -> Result<(), String> {
 }
 
 struct InventoryRow<'a> {
+    position: usize,
     original: &'a Value,
     number: u64,
     vendors: Vec<Phrase>,
@@ -450,6 +451,7 @@ impl<'a> PreparedInventory<'a> {
             .flatten()
             .enumerate()
             .map(|(i, row)| InventoryRow {
+                position: i,
                 original: row,
                 number: row["row_number"].as_u64().unwrap_or((i + 2) as u64),
                 vendors: identity(row, "vendor", "vendor_aliases", true),
@@ -484,6 +486,11 @@ impl<'a> PreparedInventory<'a> {
     }
 
     pub(crate) fn classify(&self, document: &Value) -> Option<Value> {
+        self.classify_with_row(document)
+            .map(|(_, evidence)| evidence)
+    }
+
+    pub(crate) fn classify_with_row(&self, document: &Value) -> Option<(usize, Value)> {
         if self.rows.is_empty() {
             return None;
         }
@@ -507,10 +514,10 @@ impl<'a> PreparedInventory<'a> {
                         .iter()
                         .any(|product| product.key == pair.product_key)
                 {
-                    return Some(row.result(
+                    return Some((row.position, row.result(
                         "confirmed",
                         json!({"type":"structured_pair","source":pair.source,"vendor":pair.vendor,"product":pair.product}),
-                    ));
+                    )));
                 }
             }
             for segment in &text {
@@ -520,10 +527,10 @@ impl<'a> PreparedInventory<'a> {
                         .iter()
                         .any(|product| product.occurs_in(segment))
                 {
-                    return Some(row.result(
+                    return Some((row.position, row.result(
                         "probable",
                         json!({"type":"fallback_segment","source":segment.source,"text":segment.text}),
-                    ));
+                    )));
                 }
             }
         }
@@ -538,10 +545,10 @@ impl<'a> PreparedInventory<'a> {
             };
             for pair in &pairs {
                 if products().any(|product| product.key == pair.product_key) {
-                    return Some(row.result(
+                    return Some((row.position, row.result(
                         "possible",
                         json!({"type":"structured_product_without_vendor","source":pair.source,"product":pair.product}),
-                    ));
+                    )));
                 }
             }
             for segment in &text {
@@ -553,10 +560,10 @@ impl<'a> PreparedInventory<'a> {
                         .filter(|vendor| !row.vendors.iter().any(|own| own.key == vendor.key))
                         .any(|vendor| vendor.occurs_in(segment))
                 {
-                    return Some(row.result(
+                    return Some((row.position, row.result(
                         "possible",
                         json!({"type":"product_without_structured_vendor","source":segment.source,"text":segment.text}),
-                    ));
+                    )));
                 }
             }
         }
@@ -567,6 +574,22 @@ impl<'a> PreparedInventory<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepared_matching_exposes_the_first_row_position() {
+        let filter = json!({"enabled":true,"rows":[
+            {"vendor":"Acme","product":"Gateway","row_number":7},
+            {"vendor":"Acme","product":"Console","product_aliases":["Console Plus"],"row_number":7},
+            {"vendor":"Acme","product":"Console Plus","row_number":8},
+        ]});
+        let inventory = PreparedInventory::new(&filter);
+        let record = json!({"title":"Acme Console Plus update"});
+        let (position, evidence) = inventory.classify_with_row(&record).unwrap();
+        assert_eq!(position, 1);
+        assert_eq!(evidence["row_number"], 7);
+        assert_eq!(evidence["matched_product"], "Console");
+        assert_eq!(inventory.classify(&record), Some(evidence));
+    }
+
     #[test]
     fn same_structured_entry_is_required() {
         let filter = json!({"enabled":true,"rows":[{"vendor":"Acme","product":"Widget","vendor_aliases":[],"product_aliases":[]}]});
