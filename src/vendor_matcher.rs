@@ -356,6 +356,10 @@ pub fn validate(filter: &Value) -> Result<(), String> {
 }
 
 pub fn classify(document: &Value, filter: &Value) -> Option<Value> {
+    classify_with_row(document, filter).map(|(_, evidence)| evidence)
+}
+
+pub(crate) fn classify_with_row(document: &Value, filter: &Value) -> Option<(usize, Value)> {
     if filter["enabled"] != true {
         return None;
     }
@@ -370,18 +374,20 @@ pub fn classify(document: &Value, filter: &Value) -> Option<Value> {
         let pk = identity(row, "product", "product_aliases", false);
         for (source, v, p) in &pairs {
             if vk.contains(&vendor_key(v)) && pk.contains(&key(p)) {
-                return Some(
+                return Some((
+                    i,
                     json!({"confidence":"confirmed","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"structured_pair","source":source,"vendor":v,"product":p}}),
-                );
+                ));
             }
         }
         if !complete {
             for (source, segment) in &segments {
                 let sk = key(segment);
                 if vk.iter().any(|v| contains(&sk, v)) && pk.iter().any(|p| contains(&sk, p)) {
-                    return Some(
+                    return Some((
+                        i,
                         json!({"confidence":"probable","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"fallback_segment","source":source,"text":segment}}),
-                    );
+                    ));
                 }
             }
         }
@@ -412,9 +418,10 @@ pub fn classify(document: &Value, filter: &Value) -> Option<Value> {
         let own_vendor_keys = identity(row, "vendor", "vendor_aliases", true);
         for (source, _, product) in &pairs {
             if products.contains(&key(product)) {
-                return Some(
+                return Some((
+                    i,
                     json!({"confidence":"possible","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"structured_product_without_vendor","source":source,"product":product}}),
-                );
+                ));
             }
         }
         for (source, segment) in &segments {
@@ -425,9 +432,10 @@ pub fn classify(document: &Value, filter: &Value) -> Option<Value> {
                     .filter(|v| !own_vendor_keys.contains(v))
                     .any(|v| contains(&sk, v))
             {
-                return Some(
+                return Some((
+                    i,
                     json!({"confidence":"possible","matched_vendor":row["vendor"],"matched_product":row["product"],"row_number":row["row_number"].as_u64().unwrap_or((i+2) as u64),"evidence":{"type":"product_without_structured_vendor","source":source,"text":segment}}),
-                );
+                ));
             }
         }
     }
@@ -447,6 +455,21 @@ mod tests {
             classify(&matched, &filter).unwrap()["confidence"],
             "confirmed"
         );
+    }
+
+    #[test]
+    fn exposes_the_position_of_the_first_matching_row() {
+        let filter = json!({"enabled":true,"rows":[
+            {"vendor":"Acme","product":"Gateway","row_number":7},
+            {"vendor":"Acme","product":"Console","product_aliases":["Console Plus"],"row_number":7},
+            {"vendor":"Acme","product":"Console Plus","row_number":8},
+        ]});
+        let record = json!({"title":"Acme Console Plus update"});
+        let (position, evidence) = classify_with_row(&record, &filter).unwrap();
+        assert_eq!(position, 1);
+        assert_eq!(evidence["row_number"], 7);
+        assert_eq!(evidence["matched_product"], "Console");
+        assert_eq!(classify(&record, &filter), Some(evidence));
     }
 
     #[test]

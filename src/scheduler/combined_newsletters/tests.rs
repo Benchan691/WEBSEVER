@@ -4,8 +4,11 @@ use crate::scheduler::{
     newsletter_receipt, newsletter_source_version, newsletters_tick, text_hash, tick,
 };
 use crate::subscriptions::NewsletterChange;
-use axum::{Json, Router, routing::post};
+use axum::{Json, Router, http::StatusCode, routing::post};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const VALID_SUMMARY: &str = r#"{"overview":"Acme Gateway has several reported security updates.","impacts":[],"affected_systems":["Acme Gateway"]}"#;
 
 fn date(day: i64) -> bson::DateTime {
     bson::DateTime::from_millis(day * 86_400_000)
@@ -40,6 +43,10 @@ fn advisory(number: usize, source: &str, run: &str, keys: &[&str]) -> Newsletter
         observed_at: date(2),
         source_version_at: Some(date(2)),
         scrape_run_id: Some(run.to_owned()),
+        product_match: Some(NewsletterProductMatch {
+            row_index: 0,
+            product: "Gateway".to_owned(),
+        }),
     }
 }
 
@@ -48,14 +55,15 @@ fn groups(items: &[NewsletterMatch]) -> Vec<Vec<usize>> {
         .iter()
         .filter_map(Candidate::from_item)
         .collect::<Vec<_>>();
-    bulletin_groups(&candidates)
+    product_groups(&candidates)
 }
 
 #[test]
-fn grouping_needs_four_distinct_cves_in_one_bulletin_provider_and_scrape() {
+fn grouping_needs_four_distinct_cves_in_one_product_row_provider_and_scrape() {
     let mut items = (0..4)
         .map(|nr| advisory(nr, "nvd", "run", &["id:bulletin"]))
         .collect::<Vec<_>>();
+    items[3] = advisory(3, "nvd", "run", &["id:different-bulletin"]);
     assert_eq!(groups(&items), [vec![0, 1, 2, 3]]);
     assert!(groups(&items[..3]).is_empty());
 
@@ -65,7 +73,13 @@ fn grouping_needs_four_distinct_cves_in_one_bulletin_provider_and_scrape() {
     assert!(groups(&items).is_empty());
     items[3] = advisory(3, "nvd", "other-run", &["id:bulletin"]);
     assert!(groups(&items).is_empty());
-    items[3] = advisory(3, "nvd", "run", &["id:other-bulletin"]);
+    items[3] = advisory(3, "nvd", "run", &[]);
+    items[3].product_match.as_mut().unwrap().row_index = 1;
+    assert!(groups(&items).is_empty());
+    items[3].product_match = None;
+    assert!(groups(&items).is_empty());
+    items[3] = advisory(3, "nvd", "run", &[]);
+    items[3].scrape_run_id = None;
     assert!(groups(&items).is_empty());
 
     items[0].document.insert(
@@ -81,36 +95,42 @@ fn grouping_needs_four_distinct_cves_in_one_bulletin_provider_and_scrape() {
 }
 
 #[test]
-fn qualifying_overlap_excludes_ambiguous_advisories_and_equivalent_links_form_one_group() {
-    let mut items = (0..4)
-        .map(|nr| {
-            advisory(
-                nr,
-                "nvd",
-                "run",
-                &[
-                    "url:https://example.test/bulletin/a",
-                    "url:https://example.test/bulletin/b",
-                ],
-            )
+fn product_rows_form_separate_groups_even_when_a_bulletin_covers_both() {
+    let items = (0..8)
+        .map(|number| {
+            let mut item = advisory(number, "nvd", "run", &["id:shared-bulletin"]);
+            item.product_match.as_mut().unwrap().row_index = number % 2;
+            item
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(groups(&items), [vec![0, 2, 4, 6], vec![1, 3, 5, 7]]);
+}
+
+#[test]
+fn cve_org_records_with_bare_codes_can_group() {
+    let items = (0..4)
+        .map(|number| {
+            let mut item = advisory(number, "cve", "run", &[]);
+            item.document
+                .insert("code", format!("2026-{}", 91000 + number));
+            item
         })
         .collect::<Vec<_>>();
     assert_eq!(groups(&items), [vec![0, 1, 2, 3]]);
-    items[3] = advisory(3, "nvd", "run", &["url:https://example.test/bulletin/a"]);
-    items.push(advisory(
-        4,
-        "nvd",
-        "run",
-        &["url:https://example.test/bulletin/b"],
-    ));
-    assert!(groups(&items).is_empty());
 }
 
 fn subscription(emails: &[&str], after: bson::DateTime) -> Document {
-    let filters = json!({
-        "sources":["nvd"], "status":["High"],
-        "vendor_product_filter":{"enabled":true,"rows":[{"vendor":"Acme","product":"Gateway"}]},
-    });
+    subscription_with_filters(
+        emails,
+        after,
+        json!({
+            "sources":["nvd"], "status":["High"],
+            "vendor_product_filter":{"enabled":true,"rows":[{"vendor":"Acme","product":"Gateway"}]},
+        }),
+    )
+}
+
+fn subscription_with_filters(emails: &[&str], after: bson::DateTime, filters: Value) -> Document {
     doc! {
         "_id": ObjectId::new(), "emails": emails,
         "newsletter_profile": {
@@ -122,26 +142,38 @@ fn subscription(emails: &[&str], after: bson::DateTime) -> Document {
     }
 }
 
-async fn stub_model(
-    content: &'static str,
-) -> (
-    String,
-    tokio::task::JoinHandle<()>,
-    std::sync::Arc<AtomicUsize>,
-) {
+async fn test_model(
+    content: Option<&'static str>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    let client = reqwest::Client::new();
     let router = Router::new().route(
         "/chat/completions",
-        post(move || {
-            let count = count.clone();
+        post(move |Json(payload): Json<Value>| {
+            let received = received.clone();
+            let client = client.clone();
             async move {
-                count.fetch_add(1, Ordering::Relaxed);
-                Json(json!({"choices":[{"message":{"content":content}}]}))
+                received.lock().unwrap().push(payload.clone());
+                if let Some(content) = content {
+                    return Ok((
+                        StatusCode::OK,
+                        Json(json!({"choices":[{"message":{"content":content}}]})),
+                    ));
+                }
+                let response = client
+                    .post("http://127.0.0.1:19081/v1/chat/completions")
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let status = response.status();
+                let result: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                Ok::<_, StatusCode>((status, Json(result)))
             }
         }),
     );
@@ -153,7 +185,7 @@ async fn stub_model(
 #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for an isolated replica set"]
 async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_advisories() {
     let mut state = test_state().await;
-    let (model, server, calls) = stub_model("{}").await;
+    let (model, server, calls) = test_model(Some("{}")).await;
     state.cfg.file =
         json!({"newsletter":{"cve_grouping_enabled":true},"enriched":{"llm_base_url":model}});
     let mut sub = subscription(&["customer@example.test"], date(1));
@@ -189,7 +221,7 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
     })
     .await;
     assert!(sends.lock().unwrap().is_empty());
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(calls.lock().unwrap().is_empty());
     let still_waiting = subs.find_one(doc! {"_id":id}).await.unwrap().unwrap();
     assert_eq!(
         still_waiting
@@ -237,7 +269,7 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
         Ok(())
     })
     .await;
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
     let titles = sends.into_inner().unwrap();
     assert_eq!(titles.len(), 4);
     assert!(!titles.iter().any(|title| title.contains("91004")));
@@ -263,7 +295,7 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
     .await;
     assert_eq!(individual_sends.load(Ordering::Relaxed), 4);
     assert_eq!(
-        calls.load(Ordering::Relaxed),
+        calls.lock().unwrap().len(),
         1,
         "legacy subscriptions do not call AI"
     );
@@ -275,7 +307,7 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
 #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for an isolated replica set"]
 async fn grouping_counts_only_due_items_and_recovers_an_accepted_email() {
     let mut state = test_state().await;
-    let (model, server, calls) = stub_model(r#"{"title":"Gateway security update","overview":"Acme released security fixes for Gateway."}"#).await;
+    let (model, server, calls) = test_model(Some(VALID_SUMMARY)).await;
     state.cfg.file =
         json!({"newsletter":{"cve_grouping_enabled":true},"enriched":{"llm_base_url":model}});
     let first = "first@example.test";
@@ -327,7 +359,7 @@ async fn grouping_counts_only_due_items_and_recovers_an_accepted_email() {
     })
     .await;
     assert_eq!(sent.into_inner().unwrap(), vec![second.to_owned(); 3]);
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(calls.lock().unwrap().is_empty());
     assert_eq!(
         history.count_documents(doc! {"email":first}).await.unwrap(),
         1
@@ -368,11 +400,13 @@ async fn grouping_counts_only_due_items_and_recovers_an_accepted_email() {
     server.abort();
 }
 
-#[tokio::test]
-#[ignore = "controlled Mac run with fixture MongoDB, local AI and Mailpit"]
-async fn controlled_fixture_sends_one_hkcert_email_to_mailpit() {
+fn require_local_smtp() {
     assert_eq!(std::env::var("SMTP_HOST").as_deref(), Ok("127.0.0.1"));
     assert_eq!(std::env::var("SMTP_PORT").as_deref(), Ok("11025"));
+}
+
+async fn mac_fixture_state() -> AppState {
+    require_local_smtp();
     let fixture = std::env::var("CVE_NEWSLETTER_FIXTURE_DB").unwrap();
     assert!(fixture.starts_with("newsletter_fixture_"));
     let mut state = test_state().await;
@@ -381,9 +415,68 @@ async fn controlled_fixture_sends_one_hkcert_email_to_mailpit() {
     state.cfg.web_database = state.web.name().to_owned();
     state.cfg.vulnerabilities_database = fixture;
     state.cfg.file = json!({
-        "newsletter":{"cve_grouping_enabled":true},
+        "newsletter":{
+            "cve_grouping_enabled":true,
+            "ai_context_tokens":8192,
+            "ai_tokenizer_url":"http://127.0.0.1:19080/tokenize",
+        },
         "enriched":{"llm_base_url":"http://127.0.0.1:19081/v1","llm_model":"mac-test-model"}
     });
+    state
+}
+
+async fn mailpit_message_ids(state: &AppState, recipient: &str) -> Vec<String> {
+    let response: Value = state
+        .http
+        .get("http://127.0.0.1:18025/api/v1/search")
+        .query(&[("query", format!("to:{recipient}"))])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    response["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["ID"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn mailpit_html(state: &AppState, message_id: &str) -> String {
+    let message: Value = state
+        .http
+        .get(format!(
+            "http://127.0.0.1:18025/api/v1/message/{message_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    message["HTML"].as_str().unwrap().to_owned()
+}
+
+fn assert_cve_list(html: &str, numbers: impl IntoIterator<Item = usize>) {
+    for number in numbers {
+        assert_eq!(
+            html.matches(&format!("<li>CVE-2026-{number}</li>")).count(),
+            1
+        );
+    }
+    assert!(!html.contains("<table"));
+}
+
+#[tokio::test]
+#[ignore = "controlled Mac run with fixture MongoDB, local AI and Mailpit"]
+async fn controlled_fixture_sends_one_hkcert_email_to_mailpit() {
+    let state = mac_fixture_state().await;
     let recipient = format!(
         "newsletter-fixture-{}@example.test",
         ObjectId::new().to_hex()
@@ -412,75 +505,164 @@ async fn controlled_fixture_sends_one_hkcert_email_to_mailpit() {
             .unwrap()
             .starts_with("[Fixture] nvd ")
     );
-    let mail: Value = state
-        .http
-        .get("http://127.0.0.1:18025/api/v1/search")
-        .query(&[("query", format!("to:{recipient}"))])
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let messages = mail["messages"].as_array().unwrap();
+    let messages = mailpit_message_ids(&state, &recipient).await;
     assert_eq!(messages.len(), 1, "Mailpit captured one email");
-    let message_id = messages[0]["ID"].as_str().unwrap();
-    let message: Value = state
-        .http
-        .get(format!(
-            "http://127.0.0.1:18025/api/v1/message/{message_id}"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let html = message["HTML"].as_str().unwrap();
-    for number in 91000..91004 {
-        assert!(html.contains(&format!("CVE-2026-{number}")));
-    }
+    let message_id = &messages[0];
+    let html = mailpit_html(&state, message_id).await;
+    assert_cve_list(&html, 91000..91004);
     assert!(!html.contains("CVE-2026-91004"));
-    assert!(html.contains("Affected systems") && html.contains("Recommendation"));
-    assert!(html.contains("security.example.test"));
+    assert!(html.contains("Affected system") && html.contains("Impact"));
     println!("Mailpit message {message_id} for {recipient}");
     state.web.drop().await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for disposable test state"]
-async fn combined_email_keeps_all_advisory_rows_beyond_the_ai_input_limit() {
-    let mut state = test_state().await;
-    let (model, server, calls) = stub_model(
-        r#"{"title":"Gateway security update","overview":"Acme released security fixes for Gateway."}"#,
-    )
-    .await;
-    state.cfg.file = json!({"enriched":{"llm_base_url":model}});
-    let rows = (0..10)
-        .map(|number| advisory(number, "nvd", "run", &["id:bulletin"]))
-        .collect::<Vec<_>>();
-    let candidates = rows
-        .iter()
-        .map(|row| Candidate::from_item(row).unwrap())
-        .collect::<Vec<_>>();
-    let members = candidates.iter().collect::<Vec<_>>();
-    let mail = render_group(&state, &members, &Value::Null, &Value::Null)
+#[ignore = "controlled Mac run with a seeded NVD fixture, local AI and Mailpit"]
+async fn controlled_nvd_linux_batch_sends_one_email_to_mailpit() {
+    let state = mac_fixture_state().await;
+    let recipient = format!("newsletter-linux-{}@example.test", ObjectId::new().to_hex());
+    let sub = subscription_with_filters(
+        &[&recipient],
+        date(1),
+        json!({
+            "sources":["nvd"],"include_unknown":true,
+            "vendor_product_filter":{"enabled":true,"rows":[{"vendor":"Linux","product":"Linux Kernel"}]},
+        }),
+    );
+    db::collection(&state.web, "sub_account")
+        .insert_one(sub)
         .await
         .unwrap();
-    let table = mail
-        .html
-        .split_once("<table>")
+    tick(&state).await;
+    tick(&state).await;
+
+    let receipts = db::collection(&state.web, "newsletter_deliveries")
+        .find(doc! {"email":&recipient})
+        .await
         .unwrap()
-        .1
-        .split_once("</table>")
-        .unwrap()
-        .0;
-    assert_eq!(table.matches("<tr>").count(), 11);
-    assert!(table.contains("CVE-2026-91009"));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let messages = mailpit_message_ids(&state, &recipient).await;
+    assert_eq!(
+        (receipts.len(), messages.len()),
+        (1, 1),
+        "expected one receipt and one Mailpit message for {recipient}"
+    );
+    assert_eq!(receipts[0].get_array("members").unwrap().len(), 5);
+    assert_eq!(receipts[0].get_str("source_provider"), Ok("nvd"));
+    let message_id = &messages[0];
+    let html = mailpit_html(&state, message_id).await;
+    assert_cve_list(&html, [146234, 146237, 146238, 146239, 146240]);
+    assert!(html.contains("Linux Kernel security updates (5 CVEs)"));
+    println!("Mailpit message {message_id} for {recipient}");
+    state.web.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI and loopback Mailpit"]
+async fn large_product_groups_send_complete_cve_lists_with_one_bounded_ai_request() {
+    require_local_smtp();
+    let live_model = std::env::var("NEWSLETTER_TEST_USE_MAC_MODEL").as_deref() == Ok("1");
+    let (model, server, calls) = test_model((!live_model).then_some(VALID_SUMMARY)).await;
+    for (iteration, count) in [20, 21, 100].into_iter().enumerate() {
+        let mut state = test_state().await;
+        state.cfg.file = json!({
+            "newsletter":{"cve_grouping_enabled":true,"ai_context_tokens":8192},
+            "enriched":{"llm_base_url":model,"llm_model":"mac-test-model"},
+        });
+        if live_model {
+            state.cfg.file["newsletter"]["ai_tokenizer_url"] =
+                json!("http://127.0.0.1:19080/tokenize");
+        }
+        let recipient = format!(
+            "newsletter-{count}-{}@example.test",
+            ObjectId::new().to_hex()
+        );
+        let sub = subscription(&[&recipient], date(1));
+        db::collection(&state.web, "sub_account")
+            .insert_one(sub)
+            .await
+            .unwrap();
+        let mut documents = Vec::new();
+        for number in 0..count {
+            let mut row = advisory(number, "nvd", "run", &[]).document;
+            let details = row.get_document_mut("details").unwrap();
+            details.remove("vendor_advisory_keys");
+            details.insert(
+                "description",
+                format!(
+                    "Acme Gateway update {number}. {}",
+                    "Install the supported release. ".repeat(25)
+                ),
+            );
+            row.insert("cve_ids", vec![format!("cve-2026-{}", 91000 + number)]);
+            documents.push(row);
+        }
+        db::collection(&state.vuln, "news")
+            .insert_many(documents)
+            .await
+            .unwrap();
+        db::collection(&state.vuln, "news_scrape_runs")
+            .insert_one(
+                doc! {"_id":"run","provider":"nvd","status":"completed","finished_at":date(3)},
+            )
+            .await
+            .unwrap();
+
+        tick(&state).await;
+        tick(&state).await;
+        let receipts = db::collection(&state.web, "newsletter_deliveries")
+            .find(doc! {"email":&recipient})
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].get_array("members").unwrap().len(), count);
+        let messages = mailpit_message_ids(&state, &recipient).await;
+        assert_eq!(messages.len(), 1);
+        assert_cve_list(
+            &mailpit_html(&state, &messages[0]).await,
+            91000..91000 + count,
+        );
+        let request = {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), iteration + 1);
+            calls[iteration].clone()
+        };
+        assert_eq!(request["max_tokens"], 1_024);
+        assert_eq!(
+            request["response_format"]["schema"]["required"],
+            json!(["overview", "impacts", "affected_systems"])
+        );
+        let input =
+            json!({"messages":request["messages"],"response_format":request["response_format"]})
+                .to_string();
+        let cost = if live_model {
+            let reply: Value = state
+                .http
+                .post("http://127.0.0.1:19080/tokenize")
+                .json(&json!({"content":input,"add_special":false,"parse_special":false}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            reply["tokens"].as_array().unwrap().len()
+        } else {
+            input.len()
+        };
+        assert!(cost <= 6_144);
+        println!(
+            "{count} CVEs, one summary request with input cost {cost} and one Mailpit message {}",
+            messages[0],
+        );
+        state.web.drop().await.unwrap();
+    }
     server.abort();
 }
