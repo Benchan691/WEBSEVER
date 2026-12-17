@@ -3,10 +3,12 @@
   "ingress_image": "nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3",
   "mongo_image": "mongo@sha256:b6421fd6d1c5ded6377b397d8983e2f82e2100dc5123332dcfda2065a472be5b",
   "compatible_from": [
-    "citic-vulnews-v1.1.4"
+    "citic-vulnews-v1.1.5"
   ],
   "mongo_schema": {
-    "changed": false
+    "changed": true,
+    "migration": "During the maintenance window, verify the signed ops archive and run the newsletter-indexes plan, apply and verify modes with the MongoDB administrator tools service. Require all three replica members to be healthy. The migration adds indexes to web.newsletter_deliveries, vulnerabilities.news and vulnerabilities.news_scrape_runs without changing documents. Verify all indexes before publishing the stable release.",
+    "rollback": "Roll back the application to v1.1.5 if needed. Keep the additive indexes, delivery receipts, saved group members and scrape cursors. Reconcile any uncertain SMTP deliveries before retrying. Do not drop indexes as part of application rollback."
   },
   "mongo_rollback_verified": false
 }

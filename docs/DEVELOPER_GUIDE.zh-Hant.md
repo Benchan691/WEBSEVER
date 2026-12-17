@@ -101,7 +101,7 @@ flowchart LR
 
 ### 2.1 主要技術
 
-套件名稱為 `webserver-rust`，版本 `1.1.5`，採用 Rust 2024 edition。Docker 建置映像和安裝程式以 Rust 1.91 為目標；實際依賴版本鎖定於 [Cargo.lock](../Cargo.lock)。
+套件名稱為 `webserver-rust`，版本 `1.1.6`，採用 Rust 2024 edition。Docker 建置映像和安裝程式以 Rust 1.91 為目標；實際依賴版本鎖定於 [Cargo.lock](../Cargo.lock)。
 
 | 範疇 | 程式庫或作法 |
 | --- | --- |
