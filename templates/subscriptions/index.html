@@ -81,7 +81,7 @@
                                 <input id="newsletter-combine-related-cves" class="form-check-input" type="checkbox" aria-describedby="newsletter-combine-related-cves-help">
                                 <label class="form-check-label" for="newsletter-combine-related-cves">{{ t('Combine related CVEs into one email') }}</label>
                                 <div id="newsletter-combine-related-cves-help" class="form-text">
-                                    {{ t('Groups four or more matching CVEs from the same bulletin, source, and scrape. Requires an enabled product list.') }}
+                                    {{ t('Groups four or more matching CVEs from the same product list row, source provider, and completed scrape. Requires an enabled product list.') }}
                                     {% if not newsletter_grouping_available %}{{ t('Combined delivery is paused on this deployment.') }}{% endif %}
                                 </div>
                             </div>

@@ -1704,14 +1704,6 @@ fn newsletter_filter(filters: &Value, physical_collection: &str) -> Document {
     }
 }
 
-fn inventory_match(document: &Document, filters: &Value) -> bool {
-    let inventory = &filters["vendor_product_filter"];
-    if inventory["enabled"] != true {
-        return true;
-    }
-    vendor_matcher::classify(&db::bson_json(document), inventory).is_some()
-}
-
 async fn profile_has_collection_scope(state: &AppState, filters: &Value) -> bool {
     if !selected_provider_names(filters, &state.cfg.vulnerabilities_collection).is_empty() {
         return true;
@@ -1737,6 +1729,11 @@ impl NewsletterChange {
     }
 }
 
+pub(crate) struct NewsletterProductMatch {
+    pub row_index: usize,
+    pub product: String,
+}
+
 pub(crate) struct NewsletterMatch {
     pub source: String,
     pub selection_id: String,
@@ -1747,6 +1744,7 @@ pub(crate) struct NewsletterMatch {
     pub observed_at: bson::DateTime,
     pub source_version_at: Option<bson::DateTime>,
     pub scrape_run_id: Option<String>,
+    pub product_match: Option<NewsletterProductMatch>,
 }
 
 pub(crate) struct ProfileMatchBatch {
@@ -1812,9 +1810,20 @@ fn newsletter_match(
     if !first_delivery_allowed && !revision_delivery_allowed {
         return None;
     }
-    if source != "wiz" && !inventory_match(&document, filters) {
-        return None;
-    }
+    let inventory = &filters["vendor_product_filter"];
+    let product_match = if source != "wiz" && inventory["enabled"] == true {
+        let (row_index, evidence) =
+            vendor_matcher::classify_with_row(&db::bson_json(&document), inventory)?;
+        Some(NewsletterProductMatch {
+            row_index,
+            product: evidence["matched_product"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        })
+    } else {
+        None
+    };
     Some(NewsletterMatch {
         source,
         selection_id: db::id_string(&document),
@@ -1825,6 +1834,7 @@ fn newsletter_match(
         observed_at,
         source_version_at,
         scrape_run_id: scrape_run_id.map(str::to_owned),
+        product_match,
     })
 }
 

@@ -737,7 +737,9 @@ For each matching record and To recipient, the duplicate check uses:
 subscription_id + email + source_collection + selection_id
 ```
 
-First deliveries require no matching receipt and use the ordinary subject even if the source already marked the record as updated. A subscription with an earlier delivery of the same advisory cannot treat a later revision as a first delivery for a newly added recipient. An opted-in revision requires a prior receipt for that To recipient and a later observation. A dated revision must also advance the recorded source version. Legacy receipts use `sent_at` for missing version or observation dates. Successful submissions record `news_observed_at`, `source_version_at` when available, and `is_update`. Individual revision subjects begin with `[Updated]`, and each successful resend counts toward monthly statistics. In combined emails, updated rows are marked and the subject gets the prefix only when every member is a revision. New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
+First deliveries require no matching receipt and use the ordinary subject even if the source already marked the record as updated. A subscription with an earlier delivery of the same advisory cannot treat a later revision as a first delivery for a newly added recipient. An opted-in revision requires a prior receipt for that To recipient and a later observation. A dated revision must also advance the recorded source version. Legacy receipts use `sent_at` for missing version or observation dates. Successful submissions record `news_observed_at`, `source_version_at` when available, and `is_update`. Individual revision subjects begin with `[Updated]`, and each successful resend counts toward monthly statistics. Combined emails retain each member's revision status in the delivery record. The subject gets the prefix only when every member is a revision. New history includes `source_provider`, retains `source_collection` as a provider label, and records the physical vulnerability database separately. Old history without `subscription_id` does not suppress a new subscription's delivery.
+
+Combined delivery requires deployment enablement, subscription opt-in, and an enabled product list. Due advisories matching the same product-list row, source provider, and completed scrape are combined when they cover at least four distinct CVEs across multiple records. Each email lists all distinct CVEs. AI summarizes the overview, impacts, and affected systems within the configured budget. Failed summaries fall back to individual emails.
 
 ### 10.4 Failure and recovery semantics
 
@@ -1067,12 +1069,19 @@ The encryption key is not validated during core config loading. Local administra
 
 Only the SMTP host has a JSON fallback in the current mail implementation. Adding similarly named JSON fields for the other SMTP settings does not configure them.
 
-### 14.5 Report LLM settings
+### 14.5 AI settings for reports and combined newsletters
 
 | Environment variable | JSON fallback | Code behavior |
 | --- | --- | --- |
 | `ENRICHED_LLM_BASE_URL` | `/enriched/llm_base_url` | Default `http://localhost:9000/v1` |
 | `ENRICHED_LLM_MODEL` | `/enriched/llm_model` | Default empty model string |
+| `NEWSLETTER_AI_CONTEXT_TOKENS` | `/newsletter/ai_context_tokens` | Default `100000`. Set this to the model's context size for combined newsletters. Use `8192` for the standard Mac test model. |
+| `NEWSLETTER_AI_TOKENIZER_URL` | `/newsletter/ai_tokenizer_url` | Optional llama-server tokenizer URL. The app tries `/tokenize` on the configured AI server by default and budgets conservatively in bytes when the tokenizer is unavailable. |
+
+Combined newsletters use up to 12,000 input tokens, 1,024 output tokens,
+and a reserve of 1,024 tokens for the chat template. The input limit
+decreases for smaller contexts. The app builds the full CVE list, and
+one AI completion summarizes the overview, impacts, and affected systems.
 
 Related advisory lookup uses the configured MongoDB news collection. The retained `/tavily/*` settings are legacy configuration. The cache purge endpoints handle legacy cache collections.
 
