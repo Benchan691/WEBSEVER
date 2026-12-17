@@ -745,6 +745,7 @@ async fn filtered_rows<T>(
     mut map: impl FnMut(&str, Document) -> T,
 ) -> Result<Vec<T>, mongodb::error::Error> {
     let mut rows = Vec::new();
+    let inventory = vendor_product_filter.map(vendor_matcher::PreparedInventory::new);
     for name in names {
         let Some(collection) = canonical_name(state, name) else {
             continue;
@@ -753,16 +754,15 @@ async fn filtered_rows<T>(
         let mut request = collection
             .find(filter.clone())
             .sort(doc! {"observed_at": -1, "_id": -1});
-        if vendor_product_filter.is_none()
+        if inventory.is_none()
             && let Some(limit) = stop_after
         {
             request = request.limit(limit as i64);
         }
         let mut cursor = request.await?;
         while let Some(mut document) = cursor.try_next().await? {
-            if let Some(inventory) = vendor_product_filter {
-                let Some(matched) = vendor_matcher::classify(&db::bson_json(&document), inventory)
-                else {
+            if let Some(inventory) = &inventory {
+                let Some(matched) = inventory.classify(&db::bson_json(&document)) else {
                     continue;
                 };
                 if db::string(&document, "vendor").trim().is_empty()

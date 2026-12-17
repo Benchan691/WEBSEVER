@@ -25,6 +25,102 @@ function checkTopology() {
     }
 }
 
+function newsletterIndexPlan() {
+    const receiptKey = field => ({
+        subscription_id: 1, source_collection: 1, [field]: 1, email: 1, sent_at: -1, _id: -1,
+    });
+    const targets = [
+        {db: 'web', collection: 'newsletter_deliveries', specs: [
+            {name: 'newsletter_receipt_by_selection', key: receiptKey('selection_id')},
+            {name: 'newsletter_receipt_by_member', key: receiptKey('members.selection_id')},
+        ]},
+        {db: 'vulnerabilities', collection: 'news', specs: [
+            {name: 'newsletter_news_by_scrape', key: {
+                'details.scrape_run_id': 1, 'source.provider': 1, observed_at: 1, _id: 1,
+            }, partialFilterExpression: {'details.scrape_run_id': {$exists: true}}},
+            {name: 'observed_at_1__id_1', key: {observed_at: 1, _id: 1}},
+        ]},
+        {db: 'vulnerabilities', collection: 'news_scrape_runs', specs: [
+            {name: 'finished_at_1__id_1', key: {finished_at: 1, _id: 1}, sparse: true},
+        ]},
+    ];
+
+    function matches(index, spec) {
+        const sameKey = JSON.stringify(index.key) === JSON.stringify(spec.key);
+        const reverseObservation = spec.name === 'observed_at_1__id_1' &&
+            JSON.stringify(index.key) === JSON.stringify({observed_at: -1, _id: -1});
+        // The crawler requests this name whenever a scrape begins.
+        const nameCompatible = spec.name !== 'finished_at_1__id_1' || index.name === spec.name;
+        return nameCompatible && (sameKey || reverseObservation) &&
+            !index.hidden && !index.unique && index.expireAfterSeconds === undefined &&
+            !index.collation && Boolean(index.sparse) === Boolean(spec.sparse) &&
+            JSON.stringify(index.partialFilterExpression) === JSON.stringify(spec.partialFilterExpression);
+    }
+
+    function listIndexes(db, collection) {
+        let result;
+        try {
+            // A plain index listing can include definitions that are still building.
+            result = connection.getDB(db).runCommand({
+                listIndexes: collection, includeBuildUUIDs: true, cursor: {batchSize: 100},
+            });
+        } catch (error) {
+            if (error.code !== 26) throw error;
+            return [];
+        }
+        if (result.code === 26) return [];
+        if (result.ok !== 1 || result.cursor.id.toString() !== '0') {
+            throw Error(`Could not list newsletter indexes on ${db}.${collection}`);
+        }
+        return result.cursor.firstBatch.map(entry => ({
+            ...(entry.spec ?? entry), building: Boolean(entry.buildUUID),
+        }));
+    }
+
+    return targets.map(({db, collection, specs}) => {
+        const existing = listIndexes(db, collection);
+        const indexes = specs.map(spec => {
+            const named = existing.find(index => index.name === spec.name);
+            if (named && !matches(named, spec)) return {spec, status: 'conflict'};
+            const matching = existing.filter(index => matches(index, spec));
+            const ready = matching.find(index => !index.building);
+            if (ready) return {spec, status: 'ready', existingName: ready.name};
+            if (matching.length > 0) return {spec, status: 'building'};
+            return {spec, status: 'missing'};
+        });
+        return {db, collection, indexes};
+    });
+}
+
+function migrateNewsletterIndexes(mode) {
+    if (!['plan', 'apply', 'verify'].includes(mode)) throw Error('Unknown newsletter index migration mode');
+    checkTopology();
+    let plan = newsletterIndexPlan();
+    const canBuild = plan.every(target => target.indexes.every(index =>
+        index.status === 'ready' || index.status === 'missing'));
+    if (mode === 'apply' && canBuild) {
+        const status = command({replSetGetStatus: 1});
+        if (status.members.filter(member => member.health === 1 && [1, 2].includes(member.state)).length !== members.length) {
+            throw Error('Newsletter index builds require all MongoDB members to be healthy');
+        }
+        for (const {db, collection, indexes} of plan) {
+            const missing = indexes.filter(index => index.status === 'missing').map(index => index.spec);
+            if (missing.length === 0) continue;
+            const result = connection.getDB(db).runCommand({
+                createIndexes: collection, indexes: missing, commitQuorum: 'votingMembers', writeConcern: quorum,
+            });
+            if (result.ok !== 1 || result.writeConcernError) {
+                throw Error(`Could not create newsletter indexes on ${db}.${collection}`);
+            }
+        }
+        plan = newsletterIndexPlan();
+    }
+    print(JSON.stringify(plan));
+    const blocked = plan.some(target => target.indexes.some(index =>
+        index.status === 'conflict' || (mode !== 'plan' && index.status !== 'ready')));
+    if (blocked) throw Error('Newsletter index verification failed');
+}
+
 switch (action) {
 case 'init': {
     if (`${env.MONGO_NODE}:${port}` !== members[0]) throw Error('Initiate from the production primary');
@@ -64,6 +160,10 @@ case 'status': {
         defaultWriteConcern: defaults.defaultWriteConcern,
         members: status.members.map(({name, health, stateStr, optimeDate}) => ({name, health, state: stateStr, optimeDate}))}));
     if (env.CITIC_REQUIRE_ALL === 'true' && status.members.filter(member => member.health === 1 && [1, 2].includes(member.state)).length !== 3) quit(1);
+    break;
+}
+case 'newsletter-indexes': {
+    migrateNewsletterIndexes(env.CITIC_NEWSLETTER_INDEX_MODE ?? 'plan');
     break;
 }
 case 'rotate-certificate': {

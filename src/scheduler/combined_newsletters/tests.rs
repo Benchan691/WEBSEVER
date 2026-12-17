@@ -304,6 +304,85 @@ async fn running_scrape_waits_and_invalid_ai_falls_back_to_matching_individual_a
 }
 
 #[tokio::test]
+#[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for a disposable database"]
+async fn scrape_matching_keeps_legacy_records_and_complete_timestamp_boundaries() {
+    let state = test_state().await;
+    let sub = subscription(&["customer@example.test"], date(1));
+    let config = db::bson_json(&sub);
+    let profile = &config["newsletter_profile"];
+    let mut legacy = advisory(0, "nvd", "unused", &[]).document;
+    legacy
+        .get_document_mut("details")
+        .unwrap()
+        .remove("scrape_run_id");
+    let mut documents = vec![legacy];
+    for (number, run) in ["orphan", "other-provider", "running", "a-failed"]
+        .into_iter()
+        .enumerate()
+    {
+        documents.push(advisory(number + 1, "nvd", run, &["id:bulletin"]).document);
+    }
+    documents.extend(
+        (5..9).map(|number| advisory(number, "nvd", "b-completed", &["id:bulletin"]).document),
+    );
+    db::collection(&state.vuln, "news")
+        .insert_many(documents)
+        .await
+        .unwrap();
+    db::collection(&state.vuln, "news_scrape_runs")
+        .insert_many([
+            doc! {"_id":"other-provider","provider":"cve","status":"completed","finished_at":date(3)},
+            doc! {"_id":"running","provider":"nvd","status":"running"},
+            doc! {"_id":"a-failed","provider":"nvd","status":"failed","finished_at":date(3)},
+            doc! {"_id":"b-completed","provider":"nvd","status":"completed","finished_at":date(3)},
+        ])
+        .await
+        .unwrap();
+
+    let find = async |after_day| {
+        crate::subscriptions::match_finished_scrapes(
+            &state,
+            profile,
+            chrono::DateTime::from_timestamp_millis(date(after_day).timestamp_millis()).unwrap(),
+            None,
+            1,
+        )
+        .await
+        .unwrap()
+    };
+    let legacy = find(1).await;
+    assert_eq!(
+        legacy
+            .items
+            .iter()
+            .map(|item| item.selection_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "nvd:CVE-2026-91000",
+            "nvd:CVE-2026-91001",
+            "nvd:CVE-2026-91002"
+        ]
+    );
+    assert!(legacy.items.iter().all(|item| item.scrape_run_id.is_none()));
+    assert_eq!(legacy.last_scanned_at, date(2).try_to_rfc3339_string().ok());
+
+    let finished = find(2).await;
+    assert_eq!(
+        finished.last_scanned_at,
+        date(3).try_to_rfc3339_string().ok()
+    );
+    assert_eq!(finished.items.len(), 5);
+    assert_eq!(finished.items[0].selection_id, "nvd:CVE-2026-91004");
+    assert!(finished.items[0].scrape_run_id.is_none());
+    assert!(
+        finished.items[1..]
+            .iter()
+            .all(|item| item.scrape_run_id.as_deref() == Some("b-completed"))
+    );
+    state.web.drop().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires REVIEW_SEARCH_TEST_MONGO_URI for an isolated replica set"]
 async fn grouping_counts_only_due_items_and_recovers_an_accepted_email() {
     let mut state = test_state().await;

@@ -74,6 +74,36 @@ For a MongoDB 7.0 binary patch, pin the official digest and rehearse mixed
 versions and the reverse upgrade before setting `mongo_rollback_verified` to
 `true`. Schema review and binary rollback verification are independent.
 
+### Apply the newsletter indexes
+
+For a release containing the newsletter index migration, declare the additive
+index change and application rollback plan in `mongo_schema`. Run the migration
+during the maintenance window before the web rollout. Use `cluster.js` from the
+verified release's `ops.tar.gz` on a CITIC_VULNEWS MongoDB host, in the Compose
+project directory. The tools service uses the existing MongoDB admin credential.
+
+~~~sh
+set -o pipefail
+verified_ops_archive=/path/to/verified/ops.tar.gz
+run_newsletter_index_migration() {
+    tar -xOzf "$verified_ops_archive" cluster.js |
+        docker compose run --rm --no-deps -T \
+            -e CITIC_MONGO_ACTION=newsletter-indexes \
+            -e "CITIC_NEWSLETTER_INDEX_MODE=$1" \
+            --entrypoint mongosh tools --norc --nodb --quiet --file /dev/stdin
+}
+run_newsletter_index_migration plan
+run_newsletter_index_migration apply
+run_newsletter_index_migration verify
+~~~
+
+Run each step after the preceding command succeeds. The plan shows which
+indexes are ready, missing, building or in conflict. The apply step requires
+three healthy MongoDB members. After an interruption, use the plan to check
+ongoing builds and rerun apply once they finish. Start the web rollout once
+verification succeeds. An application rollback keeps these additive indexes
+and the existing delivery history, including saved group members and cursors.
+
 ## Inspect production
 
 On the coordinator:

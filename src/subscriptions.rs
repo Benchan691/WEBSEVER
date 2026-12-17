@@ -1793,7 +1793,7 @@ pub(crate) fn newsletter_publication_cutoff(
 
 fn newsletter_match(
     document: Document,
-    filters: &Value,
+    inventory: &vendor_matcher::PreparedInventory<'_>,
     published_after: bson::DateTime,
     updates_enabled_at: Option<bson::DateTime>,
     scrape_run_id: Option<&str>,
@@ -1810,10 +1810,8 @@ fn newsletter_match(
     if !first_delivery_allowed && !revision_delivery_allowed {
         return None;
     }
-    let inventory = &filters["vendor_product_filter"];
-    let product_match = if source != "wiz" && inventory["enabled"] == true {
-        let (row_index, evidence) =
-            vendor_matcher::classify_with_row(&db::bson_json(&document), inventory)?;
+    let product_match = if source != "wiz" && inventory.enabled() {
+        let (row_index, evidence) = inventory.classify_with_row(&db::bson_json(&document))?;
         Some(NewsletterProductMatch {
             row_index,
             product: evidence["matched_product"]
@@ -1879,6 +1877,7 @@ pub(crate) async fn match_profile_after(
     };
 
     let base_filter = newsletter_filter(filters, &state.cfg.vulnerabilities_collection);
+    let inventory = vendor_matcher::PreparedInventory::new(&filters["vendor_product_filter"]);
     let after_filter = doc! {
         "observed_at": {
             "$gt": after,
@@ -1913,9 +1912,13 @@ pub(crate) async fn match_profile_after(
         }
         last_scanned_at = Some(observed.to_rfc3339());
 
-        let Some(item) =
-            newsletter_match(document, filters, published_after, updates_enabled_at, None)
-        else {
+        let Some(item) = newsletter_match(
+            document,
+            &inventory,
+            published_after,
+            updates_enabled_at,
+            None,
+        ) else {
             continue;
         };
         items.push(item);
@@ -1946,6 +1949,7 @@ pub(crate) async fn match_profile(
         return Ok(output);
     }
     let filters = report_filters(profile, &state.cfg.vulnerabilities_collection);
+    let inventory = vendor_matcher::PreparedInventory::new(&filters["vendor_product_filter"]);
     let name = &state.cfg.vulnerabilities_collection;
     let mut cursor = db::collection(&state.vuln, name)
         .find(profile_filter(&filters, name))
@@ -1962,9 +1966,8 @@ pub(crate) async fn match_profile(
         "Unable to read the vulnerabilities database.".to_owned()
     })? {
         let document = db::news_json(&doc);
-        let inventory = &filters["vendor_product_filter"];
-        let matched = vendor_matcher::classify(&document, inventory);
-        if inventory["enabled"] == true && matched.is_none() {
+        let matched = inventory.classify(&document);
+        if inventory.enabled() && matched.is_none() {
             continue;
         }
         let source = document
@@ -3909,16 +3912,23 @@ mod tests {
     #[test]
     fn preview_returns_real_cve_ids_counts_and_inventory_evidence() {
         let report = inventory_report();
+        let inventory =
+            vendor_matcher::PreparedInventory::new(&report["filters"]["vendor_product_filter"]);
         let documents = [
             json!({"_id":{"$oid":"000000000000000000000001"},"code":"2026-10001","source":{"provider":"cve"},"details":{"affected":[{"vendor":"Acme","product":"Widget"}]}}),
             json!({"_id":"provider:2","cve_ids":["CVE-2026-10002"],"description":"Acme Widget has a vulnerability"}),
             json!({"_id":"provider:3","details":{"cve_id":"CVE-2026-10003","affected":[{"product":"Widget"}]}}),
         ];
-        let matches = documents.iter().map(|document| json!({
-            "selection_id": document["_id"],
-            "document": document,
-            "vendor_product_match": vendor_matcher::classify(document, &report["filters"]["vendor_product_filter"]),
-        })).collect::<Vec<_>>();
+        let matches = documents
+            .iter()
+            .map(|document| {
+                json!({
+                    "selection_id": document["_id"],
+                    "document": document,
+                    "vendor_product_match": inventory.classify(document),
+                })
+            })
+            .collect::<Vec<_>>();
         let preview = report_preview(&matches, &report);
         assert_eq!(preview["count"], 3);
         assert_eq!(preview["confirmed_count"], 1);
