@@ -31,6 +31,7 @@ async fn the_hacker_news_search_selection_and_subscription_matching() {
     let database = client.database(&format!("the_hacker_news_test_{}", ObjectId::new()));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let state = AppState {
+        vendor_filter: None,
         cfg: crate::config::Config {
             root: root.clone(),
             file: json!({}),

@@ -1,6 +1,6 @@
 use crate::{
-    AppState, ReqCtx, auth, db, mail, newsletter_statistics, newsletters, render, vendor_matcher,
-    view,
+    AppState, ReqCtx, auth, db, mail, newsletter_statistics, newsletters, render,
+    vendor_filter_api, vendor_matcher, view,
 };
 use axum::{
     body::Bytes,
@@ -1390,7 +1390,7 @@ fn notification_profile_card(name: &str, profile: &Value, newsletter: bool) -> V
         "summary_lines": summary_lines,
     })
 }
-async fn vendor_import(ctx: &ReqCtx) -> Response {
+async fn vendor_import(state: &AppState, ctx: &ReqCtx) -> Response {
     let content_type = ctx
         .headers
         .get(header::CONTENT_TYPE)
@@ -1415,6 +1415,19 @@ async fn vendor_import(ctx: &ReqCtx) -> Response {
     };
     if bytes.len() > 1024 * 1024 {
         return view::error(StatusCode::BAD_REQUEST, "CSV file is too large.");
+    }
+    if let Some(api) = &state.vendor_filter {
+        return match api.import(&bytes).await {
+            Ok(result) => view::json_response(StatusCode::OK, result),
+            Err(error) => view::error(
+                if error == vendor_filter_api::REJECTED {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                &error,
+            ),
+        };
     }
     let mut reader = csv::ReaderBuilder::new()
         .flexible(false)
@@ -1836,6 +1849,84 @@ fn newsletter_match(
     })
 }
 
+// Keep delivery eligibility and grouping from the portal while obtaining
+// product identity from the configured service in bounded batches.
+async fn newsletter_matches(
+    state: &AppState,
+    documents: Vec<Document>,
+    filters: &Value,
+    published_after: bson::DateTime,
+    updates_enabled_at: Option<bson::DateTime>,
+    scrape_run_id: Option<&str>,
+) -> Result<Vec<Option<NewsletterMatch>>, String> {
+    let inventory = vendor_matcher::PreparedInventory::new(&filters["vendor_product_filter"]);
+    if state.vendor_filter.is_none() || !inventory.enabled() {
+        return Ok(documents
+            .into_iter()
+            .map(|document| {
+                newsletter_match(
+                    document,
+                    &inventory,
+                    published_after,
+                    updates_enabled_at,
+                    scrape_run_id,
+                )
+            })
+            .collect());
+    }
+    let empty = Value::Null;
+    let no_inventory = vendor_matcher::PreparedInventory::new(&empty);
+    let mut items = documents
+        .into_iter()
+        .map(|document| {
+            newsletter_match(
+                document,
+                &no_inventory,
+                published_after,
+                updates_enabled_at,
+                scrape_run_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    let indexes = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| item.as_ref().filter(|item| item.source != "wiz").map(|_| i))
+        .collect::<Vec<_>>();
+    let values = indexes
+        .iter()
+        .map(|&i| db::bson_json(&items[i].as_ref().unwrap().document))
+        .collect::<Vec<_>>();
+    let matches =
+        vendor_filter_api::classify_batch(state, &filters["vendor_product_filter"], &values)
+            .await?;
+    for (i, matched) in indexes.into_iter().zip(matches) {
+        let Some(matched) = matched else {
+            items[i] = None;
+            continue;
+        };
+        let row = filters["vendor_product_filter"]["rows"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter().position(|row| {
+                    row["vendor"] == matched["matched_vendor"]
+                        && row["product"] == matched["matched_product"]
+                })
+            })
+            .ok_or_else(|| "The vendor filter API returned an unknown inventory row.".to_owned())?;
+        if let Some(item) = &mut items[i] {
+            item.product_match = Some(NewsletterProductMatch {
+                row_index: row,
+                product: matched["matched_product"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(items)
+}
+
 /// Return the next matching newsletter records after a delivery cursor.
 ///
 /// Records are scanned oldest first. Once `limit` matching records have been
@@ -1877,7 +1968,6 @@ pub(crate) async fn match_profile_after(
     };
 
     let base_filter = newsletter_filter(filters, &state.cfg.vulnerabilities_collection);
-    let inventory = vendor_matcher::PreparedInventory::new(&filters["vendor_product_filter"]);
     let after_filter = doc! {
         "observed_at": {
             "$gt": after,
@@ -1898,32 +1988,46 @@ pub(crate) async fn match_profile_after(
     let mut items = Vec::new();
     let mut last_scanned_at = None;
     let mut cutoff_millis = None;
-    while let Some(document) = cursor
-        .try_next()
-        .await
-        .map_err(|error| format!("Unable to read newsletter records: {error}"))?
-    {
-        let Some(observed) = observed_at(&document) else {
-            continue;
-        };
-        let observed_millis = observed.timestamp_millis();
-        if cutoff_millis.is_some_and(|cutoff| observed_millis > cutoff) {
+    'scan: loop {
+        let mut documents = Vec::new();
+        while documents.len() < vendor_filter_api::BATCH_SIZE {
+            let Some(document) = cursor
+                .try_next()
+                .await
+                .map_err(|error| format!("Unable to read newsletter records: {error}"))?
+            else {
+                break;
+            };
+            documents.push(document);
+        }
+        if documents.is_empty() {
             break;
         }
-        last_scanned_at = Some(observed.to_rfc3339());
-
-        let Some(item) = newsletter_match(
-            document,
-            &inventory,
+        let timestamps = documents.iter().map(observed_at).collect::<Vec<_>>();
+        let matches = newsletter_matches(
+            state,
+            documents,
+            filters,
             published_after,
             updates_enabled_at,
             None,
-        ) else {
-            continue;
-        };
-        items.push(item);
-        if items.len() >= limit && cutoff_millis.is_none() {
-            cutoff_millis = Some(observed_millis);
+        )
+        .await?;
+        for (observed, item) in timestamps.into_iter().zip(matches) {
+            let Some(observed) = observed else {
+                continue;
+            };
+            let observed_millis = observed.timestamp_millis();
+            if cutoff_millis.is_some_and(|cutoff| observed_millis > cutoff) {
+                break 'scan;
+            }
+            last_scanned_at = Some(observed.to_rfc3339());
+            if let Some(item) = item {
+                items.push(item);
+                if items.len() >= limit && cutoff_millis.is_none() {
+                    cutoff_millis = Some(observed_millis);
+                }
+            }
         }
     }
 
@@ -1949,7 +2053,6 @@ pub(crate) async fn match_profile(
         return Ok(output);
     }
     let filters = report_filters(profile, &state.cfg.vulnerabilities_collection);
-    let inventory = vendor_matcher::PreparedInventory::new(&filters["vendor_product_filter"]);
     let name = &state.cfg.vulnerabilities_collection;
     let mut cursor = db::collection(&state.vuln, name)
         .find(profile_filter(&filters, name))
@@ -1959,24 +2062,38 @@ pub(crate) async fn match_profile(
             tracing::error!(%error, "Unable to query report records");
             "Unable to query the vulnerabilities database.".to_owned()
         })?;
-    // Apply the limit to matches, not candidates: an inventory match may be
-    // older than the newest 10,000 unrelated records.
-    while let Some(doc) = cursor.try_next().await.map_err(|error| {
-        tracing::error!(%error, "Unable to read report records");
-        "Unable to read the vulnerabilities database.".to_owned()
-    })? {
-        let document = db::news_json(&doc);
-        let matched = inventory.classify(&document);
-        if inventory.enabled() && matched.is_none() {
-            continue;
+    // Apply the limit to matches rather than candidate records.
+    'scan: loop {
+        let mut documents = Vec::new();
+        while documents.len() < vendor_filter_api::BATCH_SIZE {
+            let Some(document) = cursor
+                .try_next()
+                .await
+                .map_err(|_| "Unable to read the vulnerabilities database.".to_owned())?
+            else {
+                break;
+            };
+            documents.push(document);
         }
-        let source = document
-            .pointer("/source/provider")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        output.push(json!({"collection":name,"source_collection":source,"selection_id":db::id_string(&doc),"vendor_product_match":matched,"document":document}));
-        if output.len() >= limit as usize {
+        if documents.is_empty() {
             break;
+        }
+        let values = documents.iter().map(db::news_json).collect::<Vec<_>>();
+        let matches =
+            vendor_filter_api::classify_batch(state, &filters["vendor_product_filter"], &values)
+                .await?;
+        for ((doc, document), matched) in documents.into_iter().zip(values).zip(matches) {
+            if filters["vendor_product_filter"]["enabled"] == true && matched.is_none() {
+                continue;
+            }
+            let source = document
+                .pointer("/source/provider")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            output.push(json!({"collection":name,"source_collection":source,"selection_id":db::id_string(&doc),"vendor_product_match":matched,"document":document}));
+            if output.len() >= limit as usize {
+                break 'scan;
+            }
         }
     }
     Ok(output)
@@ -2046,7 +2163,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         return Some(view::attachment("text/csv; charset=utf-8","vendor_product_filter_template.csv","vendor,product,vendor_aliases,product_aliases\nRed Hat,Enterprise Linux,\"Red Hat, Inc.|RedHat\",RHEL|Red Hat Enterprise Linux\nMicrosoft,Windows Server,Microsoft Corporation,Windows Server 2019|Windows Server 2022\nApache Software Foundation,HTTP Server,Apache|ASF,Apache HTTPD|httpd\n".into()));
     }
     if ctx.path == "/api/subscriptions/vendor-product-import" && ctx.method == Method::POST {
-        return Some(vendor_import(ctx).await);
+        return Some(vendor_import(state, ctx).await);
     }
     if ctx.path == "/api/subscriptions/collections" && ctx.method == Method::GET {
         return Some(match collection_rows(state).await {
@@ -3619,6 +3736,7 @@ mod tests {
             port: 0,
         };
         let state = AppState {
+            vendor_filter: None,
             cfg,
             web: database.clone(),
             vuln: database.clone(),
@@ -3718,6 +3836,7 @@ mod tests {
             port: 0,
         };
         let state = AppState {
+            vendor_filter: None,
             cfg,
             web: database.clone(),
             vuln: database.clone(),
@@ -3977,6 +4096,7 @@ mod tests {
             port: 0,
         };
         let state = AppState {
+            vendor_filter: None,
             cfg,
             web: database.clone(),
             vuln: database.clone(),

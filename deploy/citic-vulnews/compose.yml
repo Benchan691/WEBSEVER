@@ -77,10 +77,14 @@ services:
       RUST_DURABLE_REPORT_JOBS: "1"
       PILOT_MAINTENANCE_ALERTS: "true"
       CITIC_VULNEWS_MAIL_LOCK: /run/citic-vulnews-update/mail.lock
+      VENDOR_FILTER_API_TOKEN_FILE: /run/vendor-filter/token
+      VENDOR_FILTER_API_CA_FILE: /run/vendor-filter/ca.pem
     extra_hosts: *mongo-hosts
     volumes:
       - ./private/mongo-ca.pem:/run/citic-vulnews/mongo-ca.pem:ro
       - ./private/operations:/run/pilot/operations:ro
+      - ./private/vendor-filter-token:/run/vendor-filter/token:ro
+      - ./private/vendor-filter-ca.pem:/run/vendor-filter/ca.pem:ro
       - ./state/update-worker/mail.lock:/run/citic-vulnews-update/mail.lock
     ports:
       - "127.0.0.1:29100:9100"

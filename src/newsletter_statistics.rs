@@ -543,6 +543,7 @@ mod tests {
             port: 0,
         };
         let state = AppState {
+            vendor_filter: None,
             cfg,
             web: database.clone(),
             vuln: database.clone(),

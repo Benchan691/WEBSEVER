@@ -1225,6 +1225,7 @@ mod tests {
         ));
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let state = AppState {
+            vendor_filter: None,
             cfg: crate::config::Config {
                 root: root.clone(),
                 file: json!({}),

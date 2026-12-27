@@ -1,7 +1,7 @@
 use crate::{
     AppState, ReqCtx, db, newsletter_normalizer, render,
     source_categories::{self, NEWS_PROVIDERS, is_news},
-    vendor_matcher, view,
+    vendor_filter_api, vendor_matcher, view,
 };
 use axum::{
     http::{Method, StatusCode},
@@ -743,9 +743,8 @@ async fn filtered_rows<T>(
     vendor_product_filter: Option<&Value>,
     stop_after: Option<usize>,
     mut map: impl FnMut(&str, Document) -> T,
-) -> Result<Vec<T>, mongodb::error::Error> {
+) -> Result<Vec<T>, String> {
     let mut rows = Vec::new();
-    let inventory = vendor_product_filter.map(vendor_matcher::PreparedInventory::new);
     for name in names {
         let Some(collection) = canonical_name(state, name) else {
             continue;
@@ -754,31 +753,48 @@ async fn filtered_rows<T>(
         let mut request = collection
             .find(filter.clone())
             .sort(doc! {"observed_at": -1, "_id": -1});
-        if inventory.is_none()
+        if vendor_product_filter.is_none()
             && let Some(limit) = stop_after
         {
             request = request.limit(limit as i64);
         }
-        let mut cursor = request.await?;
-        while let Some(mut document) = cursor.try_next().await? {
-            if let Some(inventory) = &inventory {
-                let Some(matched) = inventory.classify(&db::bson_json(&document)) else {
-                    continue;
+        let db_error = |_| "Unable to query the vulnerabilities database.".to_owned();
+        let mut cursor = request.await.map_err(db_error)?;
+        loop {
+            let mut documents = Vec::new();
+            while documents.len() < vendor_filter_api::BATCH_SIZE {
+                let Some(document) = cursor.try_next().await.map_err(db_error)? else {
+                    break;
                 };
-                if db::string(&document, "vendor").trim().is_empty()
-                    && let Some(vendor) = matched["matched_vendor"].as_str()
-                {
-                    document.insert("vendor", vendor);
-                }
-                if db::string(&document, "product").trim().is_empty()
-                    && let Some(product) = matched["matched_product"].as_str()
-                {
-                    document.insert("product", product);
-                }
+                documents.push(document);
             }
-            rows.push(map(name, document));
-            if stop_after.is_some_and(|limit| rows.len() >= limit) {
-                return Ok(rows);
+            if documents.is_empty() {
+                break;
+            }
+            let matches = if let Some(inventory) = vendor_product_filter {
+                let values = documents.iter().map(db::bson_json).collect::<Vec<_>>();
+                vendor_filter_api::classify_batch(state, inventory, &values).await?
+            } else {
+                vec![None; documents.len()]
+            };
+            for (mut document, matched) in documents.into_iter().zip(matches) {
+                if vendor_product_filter.is_some() {
+                    let Some(matched) = matched else { continue };
+                    if db::string(&document, "vendor").trim().is_empty()
+                        && let Some(vendor) = matched["matched_vendor"].as_str()
+                    {
+                        document.insert("vendor", vendor);
+                    }
+                    if db::string(&document, "product").trim().is_empty()
+                        && let Some(product) = matched["matched_product"].as_str()
+                    {
+                        document.insert("product", product);
+                    }
+                }
+                rows.push(map(name, document));
+                if stop_after.is_some_and(|limit| rows.len() >= limit) {
+                    return Ok(rows);
+                }
             }
         }
     }
@@ -809,13 +825,7 @@ pub(crate) async fn report_inputs(
         |_, mut document| doc! {"record_id": document.remove("_id").unwrap_or(Bson::Null)},
     )
     .await
-    .map_err(|error| {
-        tracing::error!(%error, "Unable to match filtered report records");
-        view::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Unable to query the vulnerabilities database.",
-        )
-    })
+    .map_err(|error| view::error(StatusCode::SERVICE_UNAVAILABLE, &error))
 }
 
 pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
@@ -903,6 +913,7 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
             match names.first() {
                 Some(name) => query_rows(state, name, filter, offset, size as i64)
                     .await
+                    .map_err(|_| "Unable to query the vulnerabilities database.".to_owned())
                     .map(|(total, rows)| {
                         (
                             total,
@@ -935,11 +946,8 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         };
         let (total, rows) = match page_result {
             Ok(page) => page,
-            Err(_) => {
-                return Some(view::error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unable to query the vulnerabilities database.",
-                ));
+            Err(error) => {
+                return Some(view::error(StatusCode::SERVICE_UNAVAILABLE, &error));
             }
         };
         let data: Vec<Value> = rows
@@ -987,11 +995,8 @@ pub async fn handle(state: &AppState, ctx: &ReqCtx) -> Option<Response> {
         .await
         {
             Ok(documents) => documents,
-            Err(_) => {
-                return Some(view::error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unable to query the vulnerabilities database.",
-                ));
+            Err(error) => {
+                return Some(view::error(StatusCode::SERVICE_UNAVAILABLE, &error));
             }
         };
         if candidates.len() > 2000 {

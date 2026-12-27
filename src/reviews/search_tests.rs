@@ -106,6 +106,7 @@ pub(crate) async fn test_state() -> AppState {
     let database = client.database(&format!("review_search_test_{}", ObjectId::new()));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     AppState {
+        vendor_filter: None,
         cfg: crate::config::Config {
             root: root.clone(),
             file: json!({}),

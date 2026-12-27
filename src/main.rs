@@ -13,6 +13,7 @@ mod reviews;
 mod scheduler;
 mod source_categories;
 mod subscriptions;
+mod vendor_filter_api;
 mod vendor_matcher;
 mod view;
 mod zimbra;
@@ -38,6 +39,7 @@ pub struct AppState {
     pub vuln: Database,
     pub templates: Arc<Environment<'static>>,
     pub http: reqwest::Client,
+    pub vendor_filter: Option<vendor_filter_api::VendorFilterApi>,
 }
 
 pub struct ReqCtx {
@@ -390,6 +392,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vuln: client.database(&cfg.vulnerabilities_database),
         templates: Arc::new(view::environment(&root)),
         http: reqwest::Client::new(),
+        vendor_filter: vendor_filter_api::VendorFilterApi::from_env()?,
         cfg,
     };
     auth::ensure_bootstrap(&state).await?;
